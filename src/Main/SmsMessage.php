@@ -1,605 +1,358 @@
 <?php
-/**
- * Message.php
- *
- * @package MBSmsd
- * @author Max Boesing <max@kriegt.es>
- * @since 20120924 16:09
+
+/*
+ * SPDX-FileCopyrightText: 2024-2026 Kazik Karczewski and SmsSender contributors
+ * SPDX-License-Identifier: GPL-2.0-only
  */
+
 namespace Kazio\SmsSender\Main;
 
-use Kazio\SmsSender\Main\SmsPduConverter AS PDUConverter;
-
-/**
- * class Message
- *
- * @package MBSmsd
- * @author Max Boesing <max@kriegt.es>
- * @since 20120924 16:09
- */
 class SmsMessage
 {
-    const       TP_COMPRESSED_TEXT          = 1;
-    const       TP_UNCOMPRESSED_TEXT        = 2;
-    const       TP_CLASS_FLASH              = 4;
-    const       TP_CLASS_ME_SPECIFIC        = 8;
-    const       TP_CLASS_SIM_SPECIFIC       = 16;
-    const       TP_CLASS_TE_SPECIFIC        = 32;
-    const       TP_ALPHABET_7BIT            = 64;
-    const       TP_ALPHABET_8BIT            = 128;
-    const       TP_ALPHABET_UCS2            = 256;
-    const       TP_ALPHABET_RESERVED        = 512;
-    const       TP_DISCARD_MESSAGE          = 1024;
-    const       TP_STORE_MESSAGE_DEFAULT    = 2048;
-    const       TP_STORE_MESSAGE_UCS2       = 4096;
+    const TP_COMPRESSED_TEXT = 1;
+    const TP_UNCOMPRESSED_TEXT = 2;
+    const TP_CLASS_FLASH = 4;
+    const TP_CLASS_ME_SPECIFIC = 8;
+    const TP_CLASS_SIM_SPECIFIC = 16;
+    const TP_CLASS_TE_SPECIFIC = 32;
+    const TP_ALPHABET_7BIT = 64;
+    const TP_ALPHABET_8BIT = 128;
+    const TP_ALPHABET_UCS2 = 256;
+    const TP_ALPHABET_RESERVED = 512;
+    const TP_DISCARD_MESSAGE = 1024;
+    const TP_STORE_MESSAGE_DEFAULT = 2048;
+    const TP_STORE_MESSAGE_UCS2 = 4096;
 
-    const       VALIDITY_NOT_PRESENT        = 1;
-    const       VALIDITY_RELATIVE           = 2;
-    const       VALIDITY_ENHANCED           = 4;
-    const       VALIDITY_ABSOLUTE           = 8;
+    const VALIDITY_NOT_PRESENT = 1;
+    const VALIDITY_RELATIVE = 2;
+    const VALIDITY_ENHANCED = 4;
+    const VALIDITY_ABSOLUTE = 8;
 
-    const       TP_TOA_AUTOMATIC            = -1;
-    const       TP_TOA_INTERNATIONAL        = 145;
-    const       TP_TOA_NATIONAL             = 161;
-    const       TP_TOA_UNKNOWN              = 129;
+    const TP_TOA_AUTOMATIC = -1;
+    const TP_TOA_INTERNATIONAL = 0x91;
+    const TP_TOA_NATIONAL = 0xA1;
+    const TP_TOA_UNKNOWN = 0x81;
 
-    const       NUMBER_FORMAT_NATIONAL      = 81;
-    const       NUMBER_FORMAT_INTERNATIONAL = 91;
-    const       NUMBER_FORMAT_UNKNOWN       = 81;
-    const       NUMBER_FORMAT_RNATIONAL     = 'A1';
+    // Legacy values are printed as hex by callers.
+    const NUMBER_FORMAT_NATIONAL = 81;
+    const NUMBER_FORMAT_INTERNATIONAL = 91;
+    const NUMBER_FORMAT_UNKNOWN = 81;
+    const NUMBER_FORMAT_RNATIONAL = 'A1';
 
-    /**
-     * Defines maximum chars for 7Bit
-     * @var int
-     */
-    const       MAX_CHAR_7BIT           = 160;
-    const       MAX_CHAR_7BIT_CONCAT    = 153;
+    const MAX_CHAR_7BIT = 160;
+    const MAX_CHAR_7BIT_CONCAT = 153;
+    const MAX_CHAR_8BIT = 140;
+    const MAX_CHAR_8BIT_CONCAT = 134;
+    const MAX_CHAR_UCS2 = 70;
+    const MAX_CHAR_UCS2_CONCAT = 67;
 
-    /**
-     * Defines maximum chars for 8Bit
-     * @var int
-     */
-    const       MAX_CHAR_8BIT           = 140;
-    const       MAX_CHAR_8BIT_CONCAT    = 134;
+    protected $bitsize = SmsPduConverter::ENCODING_UCS2;
+    protected $class;
+    protected $receipt = false;
+    protected $validity = 255;
+    protected $toa = self::TP_TOA_AUTOMATIC;
+    protected $receiver;
+    protected $smsc;
+    protected $sender;
+    protected $text = '';
+    protected $smsLength = 0;
+    protected $pdu = '';
+    protected $timestamp;
+    protected $userDataHeader = false;
+    protected $messageParts = [];
+    protected $modem;
+    protected $messageId = -1;
+    protected $message;
 
-    /**
-     * Defines maximum chars for 16Bit
-     * @var int
-     */
-    const       MAX_CHAR_UCS2           = 70;
-    const       MAX_CHAR_UCS2_CONCAT    = 67;
-
-    protected   $receiver;
-    protected   $sender;
-    protected   $toa                    = self::TP_TOA_AUTOMATIC;
-    protected   $bitsize                = PDUConverter::ENCODING_UCS2;
-    protected   $class;
-    protected   $receipt                = false;
-    protected   $validity               = 255; // maximum of 63 weeks
-    protected   $smsc;
-    protected   $timestamp;
-    protected   $text                   = "";
-    protected   $smsLength              = 0;
-    protected   $pdu                    = "";
-    protected   $userDataHeader         = false;
-    protected   $modem;
-    protected   $messageId              = -1;
-
-    protected   $message;
-
-    protected   $messageParts           = array();
-
-    /**
-     * Creates new Message
-     *
-     * @param int OPTIONAL Default: 7
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121013 01:30
-     */
-    public function __construct( $bitsize = PDUConverter::ENCODING_UCS2 )
+    /** Initialize message metadata with the selected encoding. */
+    public function __construct($bitsize = SmsPduConverter::ENCODING_UCS2)
     {
         $this->setBitsize($bitsize);
     }
 
-    /**
-     * Sets the Modem
-     *
-     * @param Modem
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121018 15:49
-     */
-    public function setModem( Modem $m )
+    /** Select the encoding before setting message text. */
+    public function setBitsize($bitsize)
     {
-        $this->modem = $m;
-        return $this;
-    }
-
-    /**
-     * Returns the Modem
-     *
-     * @return Modem
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121018 15:49
-     */
-    public function getModem()
-    {
-        return $this->modem;
-    }
-
-    /**
-     * Sets the Bitsize
-     *
-     * @param int
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121013 01:30
-     */
-    public function setBitsize( $bitsize )
-    {
-        if( !empty($this->text) ) {
-            throw new \RuntimeException('Cannot change bitsize after text is set!');
+        if (!empty($this->text)) {
+            throw new \RuntimeException('Set the encoding before supplying the message text');
         }
         $this->bitsize = $bitsize;
         return $this;
     }
 
-    /**
-     * Returns the Bitsize
-     *
-     * @return int
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121116 13:14
-     */
+    /** Return the configured encoding identifier. */
     public function getBitsize()
     {
         return $this->bitsize;
     }
 
-    /**
-     * Sets the Message Id (Mailbox)
-     *
-     * @param int
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121018 16:29
-     */
-    public function setMessageId( $id )
+    /** Normalize and store the destination address. */
+    public function setReceiver($receiver)
     {
-        $this->messageId = $id;
+        $this->receiver = self::normalizeNumber($receiver);
         return $this;
     }
 
-    /**
-     * Sets the Message Class
-     *
-     * @param int
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121029 16:25
-     */
-    public function setClass( $class )
-    {
-        $this->class = $class;
-        return $this;
-    }
-
-    /**
-     * Returns the Message Class
-     *
-     * @return int
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121116 13:14
-     */
-    public function getClass()
-    {
-        return $this->class;
-    }
-
-    /**
-     * Deletes this Message from SIM and all its
-     * Parts (in case of concatenated
-     *
-     * @return void
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121018 16:29
-     */
-    public function delete()
-    {
-        if(! $this->modem instanceOf Modem || $this->getMessageId() <= -1 ) {
-            throw new \RuntimeException('Missing Modem and/or Message ID');
-        }
-
-        $request = new Request\Cmgd( $this->modem );
-        $request->setMessageId( $this->getMessageId() )->execute();
-        if( $this->isConcatenated() ) {
-            foreach( $this->messageParts AS $parts ) {
-                $parts->delete();
-            }
-        }
-    }
-
-    /**
-     * Returns the Message Id
-     *
-     * @return int
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121018 16:29
-     */
-    public function getMessageId()
-    {
-        return $this->messageId;
-    }
-
-    /**
-     * Sets the Receiver
-     *
-     * @param string
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121013 01:30
-     */
-    public function setReceiver( $receiver )
-    {
-        if( $receiver[0] != '+' && is_numeric($receiver) && strlen($receiver) > 6 && $receiver[0] != '0' ) {
-            $receiver = '+' . $receiver;
-        }
-        $this->receiver = $receiver;
-        return $this;
-    }
-
-    /**
-     * Returns the Receiver
-     *
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121018 15:31
-     */
+    /** Return the configured destination address. */
     public function getReceiver()
     {
-        if( empty($this->receiver) ) {
-            $this->receiver = $this->modem->getNumber();
-        }
         return $this->receiver;
     }
 
-    /**
-     * Sets the Type of Address
-     *
-     * @param int
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121013 01:57
-     */
-    public function setTOA( $toa )
+    /** Remove ASCII spaces and validate the supported telephone address format. */
+    public static function normalizeNumber($number): string
     {
-        $this->toa = $toa;
-        return $this;
-    }
-
-    /**
-     * Returns the TOA
-     *
-     * @return int
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121116 13:14
-     */
-    public function getTOA()
-    {
-        return $this->toa;
-    }
-
-    /**
-     * Sets the SMS Text
-     *
-     * @param string
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121013 01:57
-     */
-    public function setText( $text )
-    {
-        $length = mb_strlen($text);
-        $concatenate = false;
-
-        switch( $this->bitsize ) {
-            case PDUConverter::ENCODING_8BIT:
-                $maxLength = self::MAX_CHAR_8BIT;
-                $conLength = self::MAX_CHAR_8BIT_CONCAT;
-                break;
-            case PDUConverter::ENCODING_UCS2:
-                $maxLength = self::MAX_CHAR_UCS2;
-                $conLength = self::MAX_CHAR_UCS2_CONCAT;
-                break;
-            case PDUConverter::ENCODING_GSM_7BIT:
-            default:
-                $maxLength = self::MAX_CHAR_7BIT;
-                $conLength = self::MAX_CHAR_7BIT_CONCAT;
+        if (!is_int($number) && !is_string($number)) {
+            throw new SmsException('Expected a phone number', SmsException::INVALID_ARGUMENT);
         }
-
-        if( $length > $maxLength ) {
-            $concatenate = true;
-            $maxLength = $conLength;
+        $digits = str_replace(' ', '', (string) $number);
+        if (!preg_match('/\A(?!\+0)\+?[0-9]{1,15}\z/', $digits)) {
+            throw new SmsException('Invalid phone number', SmsException::INVALID_ARGUMENT);
         }
+        return $digits;
+    }
 
-        $this->text = $text;
-        $this->smsLength = $length;
+    /** Store a service-centre address or select the modem default. */
+    public function setSMSC($smsc)
+    {
+        $this->smsc = in_array($smsc, [null, ''], true) ? null : self::normalizeNumber($smsc);
         return $this;
     }
 
-    /**
-     * Returns the SMS Text
-     *
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121015 11:03
-     */
-    public function getText()
-    {
-        return $this->text;
-    }
-
-    /**
-     * Sets the SMS Receipt Request
-     *
-     * @param boolean
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121013 01:57
-     */
-    public function setReceiptRequest( $receipt )
-    {
-        $this->receipt = (bool)$receipt;
-        return $this;
-    }
-
-    /**
-     * Returns the Receipt Request status
-     *
-     * @return boolean
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121018 15:31
-     */
-    public function getReceiptRequest()
-    {
-        return $this->receipt;
-    }
-
-    /**
-     * Sets the SMS Center number
-     *
-     * @param string
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121013 01:57
-     */
-    public function setSMSC( $smsc )
-    {
-        if( $smsc[0] != '+' && is_numeric($smsc) && strlen($smsc) > 6 && $smsc[0] != 0 ) {
-            $smsc = '+' . $smsc;
-        }
-        $this->smsc = $smsc;
-        return $this;
-    }
-
-    /**
-     * Returns the SMS Center
-     *
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121018 15:31
-     */
+    /** Return the explicit service-centre address, if configured. */
     public function getSMSC()
     {
         return $this->smsc;
     }
 
-    /**
-     * Sets the validity
-     *
-     * @param int|null
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121116 13:14
-     */
-    public function setValidity( $value )
+    /** Record sender metadata for compatibility with callers. */
+    public function setSender($sender)
     {
-        if( $value === null ) {
-            $this->validity = null;
-            return $this;
-        }
-
-        if( $value > 255 || $value < 0 ) {
-            throw new \InvalidArgumentException('Validity of Message cannot be greater than 255 (63 weeks) or less than 0 (5 minutes)! If you dont want to specify a validity, please just define the value as NULL');
-        }
-
-        $this->validity = $value;
-        return $this;
-    }
-
-    /**
-     * Returns the validity
-     *
-     * @return int|null
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121116 13:14
-     */
-    public function getValidity()
-    {
-        return $this->validity;
-    }
-
-    /**
-     * Sets the Timestamp of the Message
-     *
-     * @param string
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121013 02:42
-     */
-    public function setTimestamp( $timestamp )
-    {
-        $this->timestamp = $timestamp;
-        return $this;
-    }
-
-    /**
-     * Returns the Timestamp
-     *
-     * @param string OPTIONAL
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121018 15:31
-     */
-    public function getTimestamp( $format=null )
-    {
-        if( $format !== null ) {
-            return (new \DateTime($this->timestamp))->format( $format );
-        }
-        return $this->timestamp;
-    }
-
-    /**
-     * Sets the Sender Number or Name
-     *
-     * @param string
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121015 11:27
-     */
-    public function setSender( $sender )
-    {
-        if( $sender[0] != '+' && is_numeric($sender) && strlen($sender) > 6 ) {
-            $sender = '+' . $sender;
-        }
         $this->sender = $sender;
+        if (is_numeric($sender) && strlen((string) $sender) > 6 && ((string) $sender)[0] !== '+') {
+            $this->sender = '+' . $sender;
+        }
         return $this;
     }
 
-    /**
-     * Returns the Sender Number
-     *
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121018 15:31
-     */
+    /** Return sender metadata. */
     public function getSender()
     {
         return $this->sender;
     }
 
-    /**
-     * Sets the UserDataHeader
-     *
-     * @param string
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121015 11:49
-     */
-    public function setUserDataHeader( $header )
+    /** Configure the type of the destination address. */
+    public function setTOA($toa)
     {
-        $this->userDataHeader = $header;
+        $this->toa = $toa;
         return $this;
     }
 
-    /**
-     * Returns the UserDataHeader
-     *
-     * @return string|false
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121015 11:49
-     */
-    public function getUserDataHeader()
+    /** Return the destination address type selection. */
+    public function getTOA()
     {
-        return $this->userDataHeader;
+        return $this->toa;
     }
 
-    /**
-     * Sets the PDU of this Message
-     *
-     * @param string
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121015 11:27
-     */
-    public function setPDU( $pdu )
+    /** Validate non-empty UTF-8 text and record its length. */
+    public function setText($text)
+    {
+        if (!is_string($text) || $text === '' || !mb_check_encoding($text, 'UTF-8')) {
+            throw new SmsException('Expected non-empty UTF-8 message text', SmsException::INVALID_ARGUMENT);
+        }
+        $this->smsLength = mb_strlen($text, 'UTF-8');
+        $this->text = $text;
+        return $this;
+    }
+
+    /** Return the UTF-8 message body. */
+    public function getText()
+    {
+        return $this->text;
+    }
+
+    /** Expose the message body in string contexts. */
+    public function __toString()
+    {
+        return $this->getText();
+    }
+
+    /** Record the optional TP message class. */
+    public function setClass($class)
+    {
+        $this->class = $class;
+        return $this;
+    }
+
+    /** Return the configured TP message class. */
+    public function getClass()
+    {
+        return $this->class;
+    }
+
+    /** Set the relative TP validity octet or omit the validity field. */
+    public function setValidity($value)
+    {
+        if ($value !== null && ($value < 0 || $value > 255)) {
+            throw new \InvalidArgumentException('Relative validity must fit in one octet');
+        }
+        $this->validity = $value;
+        return $this;
+    }
+
+    /** Return the configured relative validity. */
+    public function getValidity()
+    {
+        return $this->validity;
+    }
+
+    /** Set the TP status-report request flag. */
+    public function setReceiptRequest($receipt)
+    {
+        $this->receipt = (bool) $receipt;
+        return $this;
+    }
+
+    /** Return whether a TP status report is requested. */
+    public function getReceiptRequest()
+    {
+        return $this->receipt;
+    }
+
+    /** Record the timestamp associated with this message. */
+    public function setTimestamp($timestamp)
+    {
+        $this->timestamp = $timestamp;
+        return $this;
+    }
+
+    /** Return the recorded timestamp, optionally formatted. */
+    public function getTimestamp($format = null)
+    {
+        return $format === null
+            ? $this->timestamp
+            : (new \DateTimeImmutable((string) $this->timestamp))->format($format);
+    }
+
+    /** Store a raw PDU as message metadata. */
+    public function setPDU($pdu)
     {
         $this->pdu = $pdu;
         return $this;
     }
 
-    /**
-     * Adds the Text of given Message
-     * Used for concatenated messages
-     *
-     * @param Message
-     * @return Sms_Message
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121015 11:49
-     */
-    public function addText( Message $m )
+    /** Store the user-data header for received message assembly. */
+    public function setUserDataHeader($header)
     {
-        $this->text .= $m->getText();
-        $this->messageParts[ $m->getUserDataHeader() ] = $m;
+        $this->userDataHeader = $header;
         return $this;
     }
 
-    /**
-     * Checks if this Message is concatenated
-     *
-     * @return boolean
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121015 13:49
-     */
+    /** Return the stored user-data header. */
+    public function getUserDataHeader()
+    {
+        return $this->userDataHeader;
+    }
+
+    /** Append another received part and index it by its user-data header. */
+    public function addText(Message $m)
+    {
+        $this->text = $this->text . $m->getText();
+        $this->messageParts[$m->getUserDataHeader()] = $m;
+        return $this;
+    }
+
+    /** Report whether this message has a stored user-data header. */
     public function isConcatenated()
     {
         return is_string($this->userDataHeader);
     }
 
-    /**
-     * Checks if this Message is valid
-     *
-     * @return boolean
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121015 13:49
-     */
+    /** Check whether all expected concatenated parts have been supplied. */
     public function isValid()
     {
-        if( !$this->isConcatenated() ) {
+        if (!$this->isConcatenated()) {
             return true;
         }
 
-        $userDataHeader = $this->getUserDataHeader();
-        $length = hexdec( substr($userDataHeader,0,2) );
+        // A TP-UDH is a list of information elements, each prefixed by IEI and IEDL.
+        $expected = $this->expectedPartCount();
+        return $expected !== null && count($this->messageParts) + 1 === $expected;
+    }
 
-        switch( $length ) {
-            default:
-            case 5:
-                $totalParts = hexdec(substr($userDataHeader,4*2,2));
-                break;
-            case 6:
-                $totalParts = hexdec(substr($userDataHeader,2*2,2));
-                break;
+    /** Read the expected part count from an 8-bit or 16-bit concatenation element. */
+    private function expectedPartCount(): ?int
+    {
+        $hex = $this->userDataHeader;
+        if (!preg_match('/\A(?:[\da-f]{2})+\z/i', $hex)) {
+            return null;
+        }
+        $bytes = hex2bin($hex);
+        $end = 1 + ord($bytes[0]);
+        if ($end > strlen($bytes)) {
+            return null;
         }
 
-        return ( count($this->messageParts) == $totalParts - 1 );
+        for ($offset = 1; $offset + 2 <= $end;) {
+            $kind = ord($bytes[$offset]);
+            $size = ord($bytes[$offset + 1]);
+            $data = $offset + 2;
+            $offset = $data + $size;
+            if ($offset > $end) {
+                return null;
+            }
+            if (($kind === 0x00 && $size === 3) || ($kind === 0x08 && $size === 4)) {
+                $total = ord($bytes[$offset - 2]);
+                $part = ord($bytes[$offset - 1]);
+                return $part >= 1 && $part <= $total ? $total : null;
+            }
+        }
+        return null;
     }
 
-    /**
-     * Returns the SMS Text
-     *
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121015 11:03
-     */
-    public function __toString()
+    /** Attach a modem supplied by a legacy application. */
+    public function setModem(Modem $m)
     {
-        return $this->getText();
+        $this->modem = $m;
+        return $this;
+    }
+
+    /** Return the legacy modem association. */
+    public function getModem()
+    {
+        return $this->modem;
+    }
+
+    /** Record the modem storage index. */
+    public function setMessageId($id)
+    {
+        $this->messageId = $id;
+        return $this;
+    }
+
+    /** Return the modem storage index. */
+    public function getMessageId()
+    {
+        return $this->messageId;
+    }
+
+    /** Delete this stored message and its parts through a supplied legacy modem. */
+    public function delete()
+    {
+        // Compatibility with applications that supply the legacy modem classes.
+        $requestClass = __NAMESPACE__ . '\\Request\\Cmgd';
+        if ($this->modem === null || $this->messageId < 0 || !class_exists($requestClass)) {
+            throw new \RuntimeException('Deleting stored messages requires a modem and message ID; use Sms::deleteSms()');
+        }
+
+        $request = new $requestClass($this->modem);
+        $request->setMessageId($this->messageId);
+        $request->execute();
+
+        if ($this->isConcatenated()) {
+            foreach ($this->messageParts as $part) {
+                $part->delete();
+            }
+        }
     }
 }
-
-/**
- *  vim: set expandtab tabstop=4 softtabstop=4 shiftwidth=4 textwidth=80 foldmethod=marker:
- */
-

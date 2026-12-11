@@ -1,293 +1,214 @@
 <?php
 
+/*
+ * SPDX-FileCopyrightText: 2013 Matt Layher
+ * SPDX-FileCopyrightText: 2024-2026 Kazik Karczewski and SmsSender contributors
+ * SPDX-License-Identifier: GPL-2.0-only AND MIT
+ *
+ * Adapted from mdlayher/serial; last changed in this release on 2026-12-11.
+ * The upstream code retains its MIT notice in LICENSES/MIT-mdlayher-serial.txt.
+ * See LICENSE and NOTICE.md for the terms of distribution of this package.
+ */
+
 namespace Kazio\SmsSender\Interfaces;
 
+// Original serial.php by Matt Layher, 2013-03-13.
+// Direct IO transport for RS232. The 2013-03-14 revision included
+// bug fixes and optimizations.
 
-// serial.php - Matt Layher, 3/13/13
-// PHP class utilizing Direct IO to interact with a RS232 serial port
-//
-// changelog
-//
-// 3/14/13 MDL:
-//	- bugfixes and optimizations
-// 3/13/13 MDL:
-//	- initial commit
-
-use RuntimeException;
+use Kazio\SmsSender\Main\SmsException;
+use Kazio\SmsSender\Traits\Traits\ReadsAtResponses;
 
 class SmsSerialIO implements SmsInterface
 {
-    // CONSTANTS - - - - - - - - - - - - - - - - - - - -
+    use ReadsAtResponses;
 
-    // Default read/write length
     const DEFAULT_LENGTH = 1024;
-
-    // Default wait time after write (in microseconds)
     const DEFAULT_WAIT = 200000;
 
-    // Direct IO attribute defaults
     const DEFAULT_BAUD = 9600;
     const DEFAULT_BITS = 8;
     const DEFAULT_STOP = 1;
     const DEFAULT_PARITY = 0;
 
-
-    // FLAGS
-
     const O_RDWR = 2;
     const O_NOCTTY = 256;
-    const O_NONBLOCK = 4;
+    const O_NONBLOCK = 2048;
 
-    // STATIC VARIABLES - - - - - - - - - - - - - - - -
+    private const OPTIONS = [
+        'baud' => [50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200],
+        'bits' => [5, 6, 7, 8],
+        'stop' => [1, 2],
+        'parity' => [0, 1, 2],
+        'flow_control' => [0, 1],
+    ];
 
-    // Verbosity
-    private static $verbose = 1;
-
-    // Valid Direct IO (DIO) options
-    private static $OPTIONS = array(
-        "baud" => array(50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200),
-        "bits" => array(5, 6, 7, 8),
-        "stop" => array(1, 2),
-        "parity" => array(0, 1, 2),
-    );
-
-    // INSTANCE VARIABLES - - - - - - - - - - - - - - -
-
-    // Instance variables
     private $device;
-    private $options;
-
-    // Serial connection
     private $serial;
+    private array $options = [
+        'baud' => self::DEFAULT_BAUD,
+        'bits' => self::DEFAULT_BITS,
+        'stop' => self::DEFAULT_STOP,
+        'parity' => self::DEFAULT_PARITY,
+        'flow_control' => 0,
+    ];
 
-    // Previous command
-    private $command;
+    /** Validate the device and legacy flags without opening a descriptor. */
+    public function __construct($device, $flags = 02)
+    {
+        if (!is_int($flags) || ($flags & ~(self::O_RDWR | self::O_NOCTTY | self::O_NONBLOCK)) !== 0
+            || ($flags & self::O_RDWR) !== self::O_RDWR) {
+            throw new SmsException('Invalid Direct IO open flags', SmsException::INVALID_ARGUMENT);
+        }
+        $this->set_device($device);
+    }
 
-    // Valid output
-    private $valid;
+    /** Release the Direct IO descriptor if it is still open. */
+    public function __destruct()
+    {
+        $this->deviceClose();
+    }
 
-    // PUBLIC PROPERTIES - - - - - - - - - - - - - - - -
-
-    // device:
-    //  - get: device
-    //	- set: device (validated by file_exists(), created if not present)
+    /** Return the selected device path. */
     public function get_device()
     {
         return $this->device;
     }
 
+    /** Change the device path while the descriptor is closed. */
     public function set_device($device)
     {
-        if (file_exists($device)) {
-            $this->device = $device;
-            return true;
+        if ($this->serial !== null) {
+            throw new SmsException('Close the serial port before changing it', SmsException::TRANSPORT);
         }
-
-        return false;
+        $this->device = SmsSerial::validateDevicePath($device);
+        return true;
     }
 
-    // options:
-    //  - get: options array
-    //	- set: options array (validated by is_array() and keys checked)
+    /** Return the effective terminal attributes. */
     public function get_options()
     {
         return $this->options;
     }
 
+    /** Validate option names and normalize supported numeric values. */
+    public static function validateOptions($options): array
+    {
+        if (!is_array($options)) {
+            throw new SmsException('Expected serial options array', SmsException::INVALID_ARGUMENT);
+        }
+        foreach ($options as $key => $value) {
+            if (is_string($value) && preg_match('/\A[0-9]{1,6}\z/', $value)) {
+                $value = (int) $value;
+            }
+            if (!isset(self::OPTIONS[$key]) || !in_array($value, self::OPTIONS[$key], true)) {
+                throw new SmsException('Invalid serial option: ' . $key, SmsException::INVALID_ARGUMENT);
+            }
+            $options[$key] = $value;
+        }
+        return $options;
+    }
+
+    /** Merge options and apply them if the descriptor is open. */
     public function set_options($options)
     {
-        if (is_array($options)) {
-            // Check for valid DIO attribute options
-            foreach ($options as $key => $value) {
-                // Validate option name
-                if (!array_key_exists($key, self::$OPTIONS)) {
-                    trigger_error("Invalid PHP Direct IO option specified '" . $key . "'", E_USER_WARNING);
-                    return false;
-                }
-
-                // Validate option value
-                if (!in_array($value, self::$OPTIONS[$key])) {
-                    trigger_error("Invalid PHP Direct IO value specified for " . $key . " '" . $value . "'", E_USER_WARNING);
-                    return false;
-                }
-            }
-
-            // If all checks pass, set options
-            $this->options = $options;
-            dio_tcsetattr($this->serial, $options);
-            return true;
-        }
-
-        return false;
-    }
-
-    // CONSTRUCTOR/DESTRUCTOR - - - - - - - - - - - - -
-
-    // Construct serial object using specified device with specified flags (02 = O_RDWR)
-//    public function __construct($device, $flags = 02)
-    public function __construct($device, $flags = 02)
-    {
-        // Attempt to set device...
-        if (!$this->set_device($device)) {
-            throw new \Exception("Unable to set device for serial connection");
-        }
-
-        // Check if Direct IO extension installed
-        if (!function_exists("dio_open")) {
-            throw new \Exception("PHP Direct IO is not installed, cannot open serial connection!");
-        }
-
-        // Create direct IO file handle with specified flags
-        // Combine the flags using bitwise OR
-        $flags = self::O_RDWR | self::O_NOCTTY | self::O_NONBLOCK;
-        $this->serial = dio_open($device, $flags);
-
-        // Set synchronous IO
-        dio_fcntl($this->serial, F_SETFL, O_SYNC);
-
-        // Set options default
-        $options = array(
-            "baud" => self::DEFAULT_BAUD,
-            "bits" => self::DEFAULT_BITS,
-            "stop" => self::DEFAULT_STOP,
-            "parity" => self::DEFAULT_PARITY,
-        );
-        $this->set_options($options);
-
-        $this->valid = array(
-            'OK',
-            'ERROR',
-            '+CPIN: SIM PIN',
-            '+CPIN: READY',
-            '> AT+CMGF=0',
-            '> AT+CSCS=?',
-            '>',
-            "+CMGS:"
-        );
-    }
-
-    // Close connection on destruct
-    public function __destruct()
-    {
-        if (isset($this->serial)) {
-            $this->deviceClose();
-        }
-    }
-
-    // PUBLIC METHODS - - - - - - - - - - - - - - - - -
-
-    // Close connection to serial port
-    public function deviceClose()
-    {
-        if (isset($this->serial)) {
-            dio_close($this->serial);
-            unset($this->serial);
-            return true;
-        }
-        trigger_error("Unable to close the device", E_USER_ERROR);
-        return false;
-    }
-
-    // Read data from serial port
-// 3) nic nie pasuje
-
-    public function readPort($length = self::DEFAULT_LENGTH)
-    {
-        $timeout = 10;
-        $buffer = [];
-        $endTime = time() + $timeout;
-
-    /*   dio_fcntl($this->serial, F_SETFL, O_NONBLOCK);
-
-        $w = dio_write($this->serial, "AT\r");
-        error_log("dio_write bytes=" . var_export($w, true));
-
-        $buf = '';
-        $deadline = microtime(true) + 20.0; // 1s
-
-        while (microtime(true) < $deadline) {
-            $chunk = dio_read($this->serial, 1024);
-
-            if ($chunk === false) {
-                throw new RuntimeException("dio_read() returned false");
-            }
-
-            if ($chunk !== '') {
-                $buf .= $chunk;
-                if (str_contains($buf, "OK") || str_contains($buf, "ERROR")) {
-                    break;
-                }
-            } else {
-                usleep(20_000);
+        $options = array_replace($this->options, self::validateOptions($options));
+        if ($this->serial !== null) {
+            try {
+                $this->configure($options);
+            } catch (SmsException $error) {
+                $this->deviceClose();
+                throw $error;
             }
         }
-
-        error_log("RX HEX=" . bin2hex($buf) . " RX=" . str_replace(["\r","\n"], ['<CR>','<LF>'], $buf));*/
-
-        while (time() < $endTime) {
-            $bytes = dio_read($this->serial, $length);
-            $bytes = $this->cleanRespond($bytes);
-
-            count($bytes) === 2 ? $separator = " " : $separator = "";
-
-            if ($bytes !== false) {
-                $buffer = array_merge($buffer, $bytes);
-            }
-
-            $bytes = array_map(fn($s) => trim($s), $bytes);
-
-            // 1) ERROR ma priorytet globalnie
-            foreach ($bytes as $byte) {
-                if (stripos($byte, 'ERROR') !== false) {
-                    return 'ERROR';
-                }
-            }
-            foreach (array_reverse($bytes) as $byte) {
-
-                foreach ($this->valid as $valid) {
-                    if (stripos($byte, $valid) !== false) {
-                        return $byte; // <- return only last line
-                    }
-                }
-            }
-            usleep(1000); // Sleep for 100ms to prevent busy waiting
-            }
-            return 'TIMEOUT';
-        }
-
-// Write data to serial port
-    public function sendMessage($data, $length = self::DEFAULT_LENGTH, $wait = self::DEFAULT_WAIT)
-    {
-        $bytes = dio_write($this->serial, $data);
-        $this->setCommand($data);
-        usleep($wait);
-        return $bytes;
-    }
-
-    public function deviceOpen()
-    {
+        $this->options = $options;
         return true;
     }
 
-    public function setValidOutputs($validOutputs)
+    /** Open a nonblocking character descriptor and configure the terminal. */
+    public function deviceOpen()
     {
-        $this->valid = $validOutputs;
+        if ($this->serial !== null) {
+            return true;
+        }
+        if (PHP_OS_FAMILY !== 'Linux' || !function_exists('dio_tcsetattr')) {
+            throw new SmsException('SmsSerialIO requires Linux and PHP ext-dio', SmsException::TRANSPORT);
+        }
+        clearstatcache(true, $this->device);
+        if (@filetype(realpath($this->device) ?: $this->device) !== 'char') {
+            throw new SmsException('Serial path must refer to a character device', SmsException::TRANSPORT);
+        }
+
+        $serial = @dio_open($this->device, O_RDWR | O_NOCTTY | O_NONBLOCK);
+        if (!is_resource($serial)) {
+            throw new SmsException('Unable to open the serial device through Direct IO', SmsException::TRANSPORT);
+        }
+
+        $this->serial = $serial;
+        try {
+            $stat = @dio_stat($serial);
+            if ((($stat['mode'] ?? 0) & 0170000) !== 0020000) {
+                throw new SmsException('Opened path is not a character device', SmsException::TRANSPORT);
+            }
+            $this->configure($this->options);
+        } catch (SmsException $error) {
+            $this->deviceClose();
+            throw $error;
+        }
+        return true;
     }
 
-    private function cleanRespond($bytes)
+    /** Close the Direct IO descriptor and reset pending input. */
+    public function deviceClose()
     {
-        $arr = preg_split('/\r\n|\r|\n/', $bytes);
-        // Step 3: Remove empty values from the array
-        $arr = array_filter($arr, function ($value) {
-            return $value !== '' && $value !== $this->command;
-        });
-        $this->command = "";
-        return $arr;
+        if ($this->serial !== null) {
+            $serial = $this->serial;
+            $this->serial = null;
+            $this->resetAtResponse();
+            dio_close($serial);
+        }
+        return true;
     }
 
-    private function setCommand($command)
+    /** Read an AT response in chunks up to the requested size. */
+    public function readPort($length = self::DEFAULT_LENGTH)
     {
-        $this->command = str_replace(array("\n", "\r"), '', $command);
+        $this->requireOpen();
+        if (!is_int($length) || $length < 1 || $length > 65536) {
+            throw new SmsException('Invalid Direct IO read length', SmsException::INVALID_ARGUMENT);
+        }
+        return $this->readAtResponse(fn () => @dio_read($this->serial, $length));
+    }
+
+    /** Write all bytes and wait for the requested interval. The legacy length argument is retained. */
+    public function sendMessage($data, $length = self::DEFAULT_LENGTH, $wait = self::DEFAULT_WAIT)
+    {
+        $this->requireOpen();
+        $this->writeAll($data, fn ($chunk) => @dio_write($this->serial, $chunk));
+        if ($wait > 0) {
+            usleep($wait);
+        }
+        return strlen($data);
+    }
+
+    /** Apply Direct IO terminal attributes in noncanonical mode. */
+    private function configure(array $options): void
+    {
+        try {
+            $configured = @dio_tcsetattr($this->serial, $options + ['is_canonical' => 0]);
+        } catch (\ValueError $error) {
+            throw new SmsException('Direct IO rejected the serial configuration', SmsException::TRANSPORT, $error);
+        }
+        if (!$configured) {
+            throw new SmsException('Direct IO could not apply the serial configuration', SmsException::TRANSPORT);
+        }
+    }
+
+    /** Guard I/O against an unopened descriptor. */
+    private function requireOpen(): void
+    {
+        if ($this->serial === null) {
+            throw new SmsException('Serial device is closed', SmsException::TRANSPORT);
+        }
     }
 }
-

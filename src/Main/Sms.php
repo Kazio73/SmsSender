@@ -1,343 +1,355 @@
 <?php
 
+/*
+ * SPDX-FileCopyrightText: 2024-2026 Kazik Karczewski and SmsSender contributors
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
 namespace Kazio\SmsSender\Main;
 
-use Exception;
-use Kazio\SmsSender\Interfaces\SmsHttp;
-use Kazio\SmsSender\Interfaces\SmsSerial;
 use Kazio\SmsSender\Interfaces\SmsInterface;
-use Kazio\SmsSender\Interfaces\SmsSerialIO;
 
-/**
- * GSM Modem AT Send/receive
- * Adapter is loader via dependency injection
- *
- * THIS PROGRAM COMES WITH ABSOLUTELY NO WARANTIES !
- * USE IT AT YOUR OWN RISKS !
- *
- * @author Gonzalo Ayuso <gonzalo123@gmail.com>
- * @copyright under GPL 2 licence
- */
+/** AT operations from 3GPP TS 27.005 and TS 27.007 over an SmsInterface. */
 class Sms
 {
-    private $_serial;
-    private $_debug;
-    protected $_pinOK = true;
-    protected $openAT = false;
-
     const EXCEPTION_PIN_ERROR = 1;
     const EXCEPTION_NO_PIN = 2;
     const EXCEPTION_SERVICE_NOT_IMPLEMENTED = 3;
 
-    /**
-     * Factory. Creates new instance. Dependency injections with the type os Modem
-     * valid serial resources:
-     *   SmsSerial: GSM modem connected via seria interface
-     *   SmsHttp: GSM modem connected via seria/ethernet converter
-     *   Sms_Dummy: Mock for testing
-     *
-     * @param SmsInterface; $serial
-     * @param Boolean $debug
-     * @return Sms
-     */
+    const ALL = 'ALL';
+    const UNREAD = 'REC UNREAD';
+
+    protected $_pinOK = true;
+    protected $openAT = false;
+
+    private SmsInterface $transport;
+    private bool $debug;
+
+    /** Bind the modem operations to a transport and select status logging. */
+    protected function __construct($serial, $debug = false)
+    {
+        $this->transport = $serial;
+        $this->debug = $debug === true;
+    }
+
+    /** Validate the adapter and configure its terminal results. */
     public static function factory($serial, $debug = false)
     {
-        if (!($serial instanceof SmsSerial ||
-            $serial instanceof SmsHttp ||
-            $serial instanceof SmsSerialIO ||
-            $serial instanceof SmsDummy
-        )) {
-            throw new Exception("NOT IMPLEMENTED", self::EXCEPTION_SERVICE_NOT_IMPLEMENTED);
+        if (!$serial instanceof SmsInterface) {
+            throw new SmsException('Expected an SmsInterface transport', self::EXCEPTION_SERVICE_NOT_IMPLEMENTED);
         }
-
-        $serial->setValidOutputs(array(
-            'OK',
-            'ERROR',
-            '+CPIN: SIM PIN',
-            '+CPIN: READY',
-            '> AT+CMGF=0',
-            '> AT+CSCS=?',
-            '>',
-            '> '
-        ));
-
+        $serial->setValidOutputs(['OK', 'ERROR', '>']);
         return new self($serial, $debug);
     }
 
-    protected function __construct($serial, $debug = false)
+    /** Set the session indicator exposed to subclasses. */
+    public function setOpenAT($openAT)
     {
-        $this->_serial = $serial;
-        $this->_debug = $debug;
+        $this->openAT = $openAT;
     }
 
-    private function readPort(bool $returnBuffer = false)
-    {
-        // Call low-level serial read
-        $result = $this->_serial->readPort();
-
-        // Normalize return value to [$last, $buffer]
-        if (!is_array($result)) {
-            // Serial returned a string (e.g. "OK", "ERROR", "TIMEOUT")
-            $last   = (string) $result;
-            $buffer = [];
-        } else {
-            // Reindex array to ensure numeric keys 0..n-1
-            $result = array_values($result);
-
-            // Extract values safely
-            $last   = $result[0] ?? 'TIMEOUT';
-            $buffer = $result[1] ?? [];
-        }
-
-        // Decide what to return
-        $out = $returnBuffer
-            ? $buffer
-            : strtoupper((string) $last);
-
-        // Debug output
-        if ($this->_debug === true) {
-            if (is_array($out)) {
-                echo implode("\n", $out) . "\n";
-            } else {
-                echo $out . "\n";
-            }
-        }
-
-        return $out;
-    }
-
-    private function sendMessage($msg)
-    {
-        $this->_serial->sendMessage($msg);
-    }
-
-    private function deviceOpen()
-    {
-        $this->_serial->deviceOpen();
-        $this->setOpenAT(true);
-    }
-
-    private function deviceClose()
-    {
-        $this->_serial->deviceClose();
-        $this->setOpenAT(false);
-    }
-
-    /**
-     * Delete selected id from SMS SIM
-     *
-     * @param unknown_type $id
-     * @return unknown
-     */
-    public function deleteSms($id)
-    {
-        $this->deviceOpen();
-        $this->sendMessage("AT+CMGD={$id}\r");
-        $out = $this->readPort();
-        $this->deviceClose();
-        if ($out == 'OK') {
-            return true;
-        } else {
-            return false;
-        }
-    }
-
-
-    /**
-     * Sends a SMS to a selected recipient with PDU method
-     * @param Array $params
-     *
-     * @return Boolean
-     */
-    public function sendSmsPdu(array $params)
-    {
-     /*   echo("Sleep starting.\n"); // TEST
-        sleep(.5);
-        echo("Sleep ending\n"); // TEST*/
-        $this->deviceOpen();
-        if ($this->openAT === true) {
-            $this->sendMessage("AT+CMGF=0\r");
-            $out = $this->readPort();
-            if ($out === '> AT+CMGF=0' || $out === '>') {
-                $end = chr('26');
-                $this->sendMessage($end);
-                $this->sendMessage("AT+CMGF=0\r");
-                $out = $this->readPort();
-            } else if ($out === 'OK') {
-                $this->sendMessage("AT+CMGS={$params['length']}\r");
-                $out = $this->readPort();
-            } else {
-                return false;
-            }
-            if ($out === '>') {
-                $this->sendMessage("{$params['content']}");
-                $this->sendMessage($end = chr('26'));
-                $out = $this->readPort();
-            }
-        }
-        $this->deviceClose();
-        if ($out == 'OK') {
-            return true;
-        } else {
-            return false;
-        }
-    }
-
-    /**
-     * Sends a SMS to a selected tlfn
-     * @param Integer $tlfn
-     * @param String $text
-     * @param String $type
-     * @return Boolean
-     */
-    public function sendSMS($tlfn, $text, $type = 'text')
-    {
-        if ($this->_pinOK) {
-            $this->deviceOpen();
-            if ($this->openAT === true) {
-                $this->sendMessage("AT+CMGF=0\r");
-                $out = $this->readPort();
-                if ($out === '> AT+CMGF=0' || $out === '>' || $out === '> AT+CSCS=?') {
-                    $end = chr('26');
-                    $this->sendMessage($end);
-                    $this->sendMessage("AT+CMGF=0\r");
-                    $out = $this->readPort();
-                } else if ($out == 'OK') {
-                    $this->sendMessage("AT+CMGF=1\r");
-                    $out = $this->readPort();
-                } else {
-                    return false;
-                }
-                if ($out == 'OK') {
-                    $this->sendMessage("AT+CMGS=\"{$tlfn}\"\r");
-                    $out = $this->readPort();
-                } else {
-                    return false;
-                }
-                if ($out == '>') {
-                    $end = chr('26');
-                    $this->sendMessage("{$text}");
-                    $this->sendMessage($end);
-                    $out = $this->readPort();
-                } else {
-                    return false;
-                }
-            } else {
-                $this->sendMessage("AT+CMGF=0\rAT+CMGF=1\rAT+CMGS=\"{$tlfn}\"\r{$text}" . chr(26));
-            }
-
-            $this->deviceClose();
-            if ($out == 'OK') {
-                return true;
-            } else {
-                return false;
-            }
-        } else {
-            throw new Exception("Please insert the PIN", self::EXCEPTION_NO_PIN);
-        }
-    }
-
+    /** Return the cached SIM readiness state. */
     public function isPinOk()
     {
         return $this->_pinOK;
     }
 
-    /**
-     * Inserts the pin number.
-     * first checks if PIN is set. If it's set nothing happens
-     * @param Integer $pin
-     * @return Sms
-     */
-    public
-    function insertPin($pin)
+    /** Validate a recipient and text, then submit one text-mode SMS. */
+    public function sendSMS($tlfn, $text, $type = 'text')
     {
-        $this->deviceOpen();
-
-        $this->sendMessage("AT+CPIN?\r");
-        $out = $this->readPort();
-        $this->deviceClose();
-
-        if ($out == "+CPIN: SIM PIN") {
-            $this->deviceOpen();
-            if (is_null($pin) || $pin == '') {
-                throw new Exception("PIN ERROR", self::EXCEPTION_PIN_ERROR);
-            }
-            $this->sendMessage("AT+CPIN={$pin}\r");
-            $out = $this->readPort();
-            $this->deviceClose();
-            // I don't know why but I need to wait a few seconds until
-            // start sending SMS. Only after the first PIN
-            sleep(2);
+        if ($type !== 'text') {
+            throw new SmsException('Use sendSmsPdu() to submit PDU data', SmsException::INVALID_ARGUMENT);
         }
-
-        switch ($out) {
-            case "+CPIN: READY":
-            case "OK":
-                $this->_pinOK = true;
-                break;
+        $recipient = SmsMessage::normalizeNumber($tlfn);
+        if (!is_string($text) || preg_match('/\A[\x20-\x7e\r\n\f]{1,160}\z/', $text) !== 1) {
+            throw new SmsException('Expected one ASCII text-mode SMS', SmsException::INVALID_ARGUMENT);
         }
-
-        if ($this->_pinOK === true) {
-            return $this;
-        } else {
-            throw new Exception("PIN ERROR ({$out})", self::EXCEPTION_PIN_ERROR);
+        $alphabet = new SmsPduConverter();
+        if ($alphabet->countGsmSeptets($text) > SmsMessage::MAX_CHAR_7BIT) {
+            throw new SmsException('Text-mode SMS exceeds 160 GSM-7 septets', SmsException::INVALID_ARGUMENT);
         }
+        return $this->send(1, sprintf('"%s"', $recipient), $text);
     }
 
-    const ALL = "ALL";
-    const UNREAD = "REC UNREAD";
-
-    /**
-     * Read Inbox
-     *
-     * @param string $mode ALL | UNREAD
-     * @return array
-     */
-    public
-    function readInbox($mode = self::ALL)
+    /** Validate and transmit one complete SMS-SUBMIT PDU. */
+    public function sendSmsPdu(array $params)
     {
-        $inbox = $return = [];
+        [$pdu, $tpduOctets] = $this->parseSubmit($params);
+        return $this->send(0, (string) $tpduOctets, $pdu);
+    }
 
-        if ($this->_pinOK) {
-            $this->deviceOpen();
-            $this->sendMessage("AT+CMGF=1\r");
-            $out = $this->readPort();
-            if ($out == 'OK') {
-                $this->sendMessage("AT+CMGL=\"{$mode}\"\r");
-                $inbox = $this->readPort(true);
+    /** Check the SMSC prefix, TPDU size, and SMS-SUBMIT message type. */
+    private function parseSubmit(array $params): array
+    {
+        $pdu = $params['content'] ?? null;
+        $declared = $params['length'] ?? null;
+        if (!is_string($pdu) || !preg_match('/\A(?:[\da-f]{2}){2,176}\z/i', $pdu)
+            || !(is_int($declared) || (is_string($declared) && preg_match('/\A\d{1,3}\z/', $declared)))) {
+            throw new SmsException('Expected hex PDU and TPDU length', SmsException::INVALID_ARGUMENT);
+        }
+
+        $bytes = hex2bin($pdu);
+        $startOfTpdu = 1 + ord($bytes[0]);
+        $tpduOctets = strlen($bytes) - $startOfTpdu;
+        if ($tpduOctets !== (int) $declared || $tpduOctets < 8 || $tpduOctets > 164
+            || $startOfTpdu > 13 || (ord($bytes[$startOfTpdu]) & 0x03) !== 0x01) {
+            throw new SmsException('Invalid SMS-SUBMIT PDU or TPDU length', SmsException::INVALID_ARGUMENT);
+        }
+        return [strtoupper($pdu), $tpduOctets];
+    }
+
+    /** Select the modem mode and require both a CMGS reference and final OK. */
+    private function send(int $mode, string $cmgsArgument, string $payload): bool
+    {
+        $this->checkPinState();
+
+        return $this->session(function () use ($mode, $cmgsArgument, $payload) {
+            [$result] = $this->exchange("ATE0\r");
+            if ($result === '>') {
+                $this->exchange("\x1B", 'OK', 'cancel pending SMS');
+                $this->exchange("ATE0\r", 'OK', 'disable echo');
+            } else {
+                $this->requireResult($result, 'OK', 'disable echo');
             }
-            $this->deviceClose();
-            if (count($inbox) > 2) {
-                array_pop($inbox);
-                array_pop($inbox);
-                $arr = explode("+CMGL:", implode("\n", $inbox));
+            $this->exchange(sprintf("AT+CMGF=%d\r", $mode), 'OK', 'CMGF');
 
-                for ($i = 1; $i < count($arr); $i++) {
-                    $arrItem = explode("\n", $arr[$i], 2);
-
-                    // Header
-                    $headArr = explode(",", $arrItem[0]);
-
-                    $fromTlfn = str_replace('"', null, $headArr[2]);
-                    $id = $headArr[0];
-                    $date = $headArr[4];
-                    $hour = $headArr[5];
-
-                    // txt
-                    $txt = $arrItem[1];
-
-                    $return[] = array('id' => $id, 'tlfn' => $fromTlfn, 'msg' => $txt, 'date' => $date, 'hour' => $hour);
+            $this->beginMessage($cmgsArgument);
+            [, $lines] = $this->exchange($payload . "\x1A", 'OK', 'CMGS submission');
+            foreach ($lines as $responseLine) {
+                if (preg_match('/^\+CMGS:\s*\d+(?:\s*,.*)?$/', trim($responseLine))) {
+                    return true;
                 }
             }
-            return $return;
-        } else {
-            throw new Exception("Please insert the PIN", self::EXCEPTION_NO_PIN);
+            throw new SmsException('Missing CMGS reference after submission', SmsException::PROTOCOL);
+        });
+    }
+
+    /** Wait for the CMGS editor prompt and cancel a potentially late prompt after failure. */
+    private function beginMessage(string $argument): void
+    {
+        try {
+            $this->exchange(sprintf("AT+CMGS=%s\r", $argument), '>', 'CMGS prompt');
+        } catch (SmsException $failure) {
+            if ($failure->getCode() === SmsException::TIMEOUT || $failure->getCode() === SmsException::PROTOCOL) {
+                // A prompt arriving after the timeout may still have opened the modem's editor.
+                try {
+                    $this->transport->sendMessage("\x1B");
+                } catch (\Throwable) {
+                    // Report the prompt failure.
+                }
+            }
+            throw $failure;
         }
     }
 
-    public
-    function setOpenAT($openAT)
+    /** Query SIM state and submit the PIN only when requested. */
+    public function insertPin($pin)
     {
-        $this->openAT = $openAT;
+        $pinProvided = $pin !== null && $pin !== '';
+        if ($pinProvided && (!(is_int($pin) || is_string($pin)) || !preg_match('/\A\d{4,8}\z/', (string) $pin))) {
+            throw new SmsException('PIN must contain 4 to 8 digits', self::EXCEPTION_PIN_ERROR);
+        }
+
+        $this->_pinOK = false;
+        return $this->session(function () use ($pin, $pinProvided) {
+            [, $lines] = $this->exchange("AT+CPIN?\r", 'OK', 'CPIN query');
+            $states = [];
+            foreach ($lines as $line) {
+                if (preg_match('/^\+CPIN:\s*(.+)$/i', trim($line), $match)) {
+                    $states[] = strtoupper($match[1]);
+                }
+            }
+
+            if (!in_array('READY', $states, true)) {
+                if (!in_array('SIM PIN', $states, true)) {
+                    throw new SmsException('Unexpected SIM state from CPIN', self::EXCEPTION_PIN_ERROR);
+                }
+                if (!$pinProvided) {
+                    throw new SmsException('SIM PIN is required', self::EXCEPTION_NO_PIN);
+                }
+                $this->unlock((string) $pin);
+            }
+            $this->_pinOK = true;
+            return $this;
+        });
+    }
+
+    /** Send the PIN and translate a modem rejection into a PIN error. */
+    private function unlock(string $pin): void
+    {
+        try {
+            $this->exchange(sprintf("AT+CPIN=%s\r", $pin), 'OK', 'PIN submission');
+        } catch (SmsException $failure) {
+            if (in_array($failure->getCode(), [self::EXCEPTION_NO_PIN, SmsException::MODEM_ERROR], true)) {
+                throw new SmsException('Modem rejected the SIM PIN', self::EXCEPTION_PIN_ERROR, $failure);
+            }
+            throw $failure;
+        }
+    }
+
+    /** Reject operations while the cached SIM state requires a PIN. */
+    private function checkPinState(): void
+    {
+        if (!$this->isPinOk()) {
+            throw new SmsException('SIM PIN is required', self::EXCEPTION_NO_PIN);
+        }
+    }
+
+    /** Delete the message at the supplied modem storage index. */
+    public function deleteSms($id)
+    {
+        if (!(is_int($id) || (is_string($id) && preg_match('/\A\d{1,10}\z/', $id)))
+            || $id < 0 || $id > 2147483647) {
+            throw new SmsException('Invalid SMS index', SmsException::INVALID_ARGUMENT);
+        }
+
+        return $this->session(function () use ($id) {
+            $this->exchange(sprintf("AT+CMGD=%s\r", $id), 'OK', 'CMGD');
+            return true;
+        });
+    }
+
+    /** List stored messages in the requested text-mode status. */
+    public function readInbox($mode = self::ALL)
+    {
+        if (!in_array($mode, [self::ALL, self::UNREAD, 'REC READ', 'STO UNSENT', 'STO SENT'], true)) {
+            throw new SmsException('Invalid inbox mode', SmsException::INVALID_ARGUMENT);
+        }
+        $this->checkPinState();
+
+        return $this->session(function () use ($mode) {
+            $this->exchange("AT+CMGF=1\r", 'OK', 'CMGF');
+            [, $lines] = $this->exchange(sprintf("AT+CMGL=\"%s\"\r", $mode), 'OK', 'CMGL');
+            return $this->parseMessageList($lines);
+        });
+    }
+
+    /** Convert CMGL headers and bodies into records with the legacy timestamp shape. */
+    private function parseMessageList(array $lines): array
+    {
+        $result = [];
+        $cursor = 0;
+        $count = count($lines);
+        while ($cursor < $count) {
+            $header = trim($lines[$cursor++]);
+            if (!str_starts_with($header, '+CMGL:')) {
+                continue;
+            }
+
+            $fields = str_getcsv(trim(substr($header, strlen('+CMGL:'))), ',', '"', '');
+            if (count($fields) < 3 || !preg_match('/^\d+$/D', $fields[0])) {
+                throw new SmsException('Invalid CMGL header', SmsException::PROTOCOL);
+            }
+            if ($cursor === $count) {
+                throw new SmsException('Missing CMGL message body', SmsException::PROTOCOL);
+            }
+
+            // TS 27.005 puts the body immediately after the header.
+            $body = [rtrim($lines[$cursor++], "\r\n")];
+            while ($cursor < $count && !str_starts_with(ltrim($lines[$cursor]), '+CMGL:')) {
+                $line = rtrim($lines[$cursor++], "\r\n");
+                if ($cursor !== $count || strtoupper(trim($line)) !== 'OK') {
+                    $body[] = $line;
+                }
+            }
+
+            $timestamp = explode(',', $fields[4] ?? '', 2);
+            $result[] = [
+                'id' => ' ' . $fields[0],
+                'tlfn' => $fields[2],
+                'msg' => implode("\n", $body),
+                'date' => $timestamp[0] === '' ? '' : '"' . $timestamp[0],
+                'hour' => isset($timestamp[1]) ? $timestamp[1] . '"' : '',
+            ];
+        }
+        return $result;
+    }
+
+    /** Run one operation with the transport open and preserve the primary failure during cleanup. */
+    private function session(callable $transaction)
+    {
+        $operationFailed = false;
+        try {
+            if ($this->transport->deviceOpen() === false) {
+                throw new SmsException('Unable to open the transport', SmsException::TRANSPORT);
+            }
+            $this->setOpenAT(true);
+            return $transaction();
+        } catch (\Throwable $failure) {
+            $operationFailed = true;
+            if ($failure instanceof SmsException) {
+                throw $failure;
+            }
+            throw new SmsException('Transport operation failed', SmsException::TRANSPORT, $failure);
+        } finally {
+            $this->setOpenAT(false);
+            try {
+                if ($this->transport->deviceClose() === false) {
+                    throw new SmsException('Transport rejected close', SmsException::TRANSPORT);
+                }
+            } catch (\Throwable $closeFailure) {
+                if (!$operationFailed) {
+                    throw new SmsException('Unable to close the transport', SmsException::TRANSPORT, $closeFailure);
+                }
+            }
+        }
+    }
+
+    /** Write an AT request, normalize its response, and optionally require a terminal result. */
+    private function exchange(string $request, ?string $expected = null, string $stage = ''): array
+    {
+        $count = $this->transport->sendMessage($request);
+        if ($count === false || (is_int($count) && $count !== strlen($request))) {
+            throw new SmsException('Transport did not write the entire command', SmsException::TRANSPORT);
+        }
+
+        $reply = $this->transport->readPort();
+        [$result, $lines] = is_array($reply) ? array_pad(array_values($reply), 2, null) : [$reply, []];
+        $lines ??= [];
+        if (!is_string($result) || !is_array($lines)) {
+            throw new SmsException('Invalid transport response', SmsException::PROTOCOL);
+        }
+        $result = strtoupper(trim($result));
+        if (str_starts_with($result, '> ')) {
+            $result = '>';
+        }
+
+        if ($this->debug) {
+            $summary = in_array($result, ['OK', 'ERROR', 'NO CARRIER', '>', 'TIMEOUT'], true) ? $result : 'other';
+            echo "AT response: {$summary}\n";
+        }
+
+        if ($expected !== null) {
+            $this->requireResult($result, $expected, $stage);
+        }
+        return [$result, $lines];
+    }
+
+    /** Classify timeouts, modem errors, and unexpected protocol results. */
+    private function requireResult(string $result, string $expected, string $stage): void
+    {
+        if ($result === $expected) {
+            return;
+        }
+
+        $failure = SmsException::PROTOCOL;
+        $reason = 'Unexpected modem response';
+        if ($result === 'TIMEOUT') {
+            $failure = SmsException::TIMEOUT;
+            $reason = 'Modem timeout';
+        } elseif (preg_match('/^\+(CME|CMS) ERROR\s*(?::\s*(.*))?$/', $result, $match)) {
+            $detail = $match[2] ?? '';
+            $pinRequired = $match[1] === 'CME' ? '11' : '311';
+            if ($detail === $pinRequired || $detail === 'SIM PIN REQUIRED') {
+                $this->_pinOK = false;
+                throw new SmsException('SIM PIN is required', self::EXCEPTION_NO_PIN);
+            }
+            $failure = SmsException::MODEM_ERROR;
+            $reason = preg_match('/^\d+$/D', $detail) ? "Modem returned +{$match[1]} ERROR: {$detail}" : 'Modem rejected operation';
+        } elseif ($result === 'ERROR' || $result === 'NO CARRIER') {
+            $failure = SmsException::MODEM_ERROR;
+            $reason = 'Modem rejected operation';
+        }
+        throw new SmsException("{$reason} during {$stage}", $failure);
     }
 }

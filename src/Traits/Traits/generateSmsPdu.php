@@ -1,74 +1,36 @@
 <?php
 
+/*
+ * SPDX-FileCopyrightText: 2024-2026 Kazik Karczewski and SmsSender contributors
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
 namespace Kazio\SmsSender\Traits\Traits;
 
-use Kazio\SmsSender\Main\SmsMessage as SMS;
+use Kazio\SmsSender\Main\SmsMessage;
 use Kazio\SmsSender\Main\SmsPduMaker;
+use Kazio\SmsSender\Main\SmsException;
 
 trait generateSmsPdu
 {
-    private string $number;
-    private string $smsc;
-    private string $text;
+    private SmsMessage $message;
 
-    /**
-     * This method is preparing all params
-     * @return void
-     */
-    protected  function setParams(array $params)
+    /** Build message metadata from facade parameters. */
+    protected function setParams(array $params)
     {
-        $this->number = $params['number']?:'';
-      //  $this->smsc = $params['smsc']?:'+48602951111';
-        $this->smsc = $params['smsc']?:'+48790998250';
-        $this->text = $params['text']?:'';
-
-        $this->cutText();
-        $this->checkPhone();
-    }
-
-    /**
-     * This method is cutting this text to 70 chars.
-     * @return void
-     */
-    protected function cutText()
-    {
-        $this->text = substr( $this->text, 0, 70);
-    }
-
-    /**
-     * This method add +48 before phone number
-     * @return void
-     */
-    protected function checkPhone() :void
-    {
-        if (!str_contains($this->number , '+48')){
-            $this->number = '+48'. $this->number;
+        if (isset($params['sender']) && $params['sender'] !== '') {
+            throw new SmsException('Sender ID is unavailable in SMS-SUBMIT', SmsException::INVALID_ARGUMENT);
         }
+
+        $this->message = (new SmsMessage())
+            ->setReceiver($params['number'] ?? '')
+            ->setSMSC($params['smsc'] ?? null)
+            ->setText($params['text'] ?? null);
     }
 
-    /**
-     * Method prepare PDU for sending as sms. Text is cut there to 70 chars.
-     * Default SMSC it's TMobile Poland
-     * @param array $params ['number', 'smsc','text]
-     * @return array|string  success ['length','content'}, error message
-     */
+    /** Generate a PDU without opening a transport. */
     public function generateSmsPdu()
     {
-
-        try {
-            $message = new SMS;
-            $message->setReceiver($this->number);
-            $message->setSMSC($this->smsc);
-            $message->setText($this->text);
-            $message->setSender('PTTK');
-
-            $something = new SmsPduMaker();
-
-            return $something->generatePDU($message);
-        } catch (\Exception $exception) {
-
-            return $exception->getMessage();
-        }
+        return (new SmsPduMaker())->generatePDU($this->message);
     }
-
 }

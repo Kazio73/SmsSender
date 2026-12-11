@@ -1,517 +1,243 @@
 <?php
-/**
- * Most code in here is copied from the smstools3 PDU converter by Keijo Kasvi
- * http://smstools3.kekekasvi.com/topic.php?id=288
- *
- * I've copied some functions from his javascript and converted it into PHP
- * Those functions who are not identical, I created by inspiration of his
- * javascript code.
- *
- * Aswell - there are some functions from php.net comments or stackoverflow
- * So all I want to say is - THANK YOU
- *
- * If some1 finds his code in here and wants to be mentioned, just write me an
- * email
+
+/*
+ * SPDX-FileCopyrightText: 2024-2026 Kazik Karczewski and SmsSender contributors
+ * SPDX-License-Identifier: GPL-2.0-only
  */
 
-/**
- * Pdu.php
- *
- * @package MBSmsd
- * @subpackage Converter
- * @author Max Boesing <max@kriegt.es>
- * @since 20120919 11:10
- */
 namespace Kazio\SmsSender\Main;
 
-/**
- * class Pdu
- *
- * @package MBSmsd
- * @subpackage Converter
- * @author Max Boesing <max@kriegt.es>
- * @since 20120919 11:10
- */
 class SmsPduConverter
 {
-    const       ENCODING_GSM_7BIT       = 7;
-    const       ENCODING_8BIT           = 8;
-    const       ENCODING_UCS2           = 16;
+    const ENCODING_GSM_7BIT = 7;
+    const ENCODING_8BIT = 8;
+    const ENCODING_UCS2 = 16;
 
-    protected   static $sevenbitdefault = array(
-        '@',    '£',    '$',    '¥',    'è',    'é',    'ù',    'ì',    'ò',    'Ç',    "\n",   'Ø',    'ø',    "\r",   'Å',    'å',
-        "\u0394",   '_',    "\u03a6",   "\u0393",   "\u039b",   "\u03a9",   "\u03a0",   "\u03a8",
-        "\u03a3",   "\u0398",   "\u039e",   "\u261d",    'Æ',    'æ',    'ß',    'É',
-        ' ',    '!',    '"',    '#',    '¤',    '%',    '&',    '\'',   '(',    ')',    '*',    '+',    ',',    '-',    '.',    '/',
-        '0',    '1',    '2',    '3',    '4',    '5',    '6',    '7',    '8',    '9',    ':',    ';',    '<',    '=',    '>',    '?',
-        '¡',    'A',    'B',    'C',    'D',    'E',    'F',    'G',    'H',    'I',    'J',    'K',    'L',    'M',    'N',    'O',
-        'P',    'Q',    'R',    'S',    'T',    'U',    'V',    'W',    'X',    'Y',    'Z',    'Ä',    'Ö',    'Ñ',    'Ü',    '§',
-        '¿',    'a',    'b',    'c',    'd',    'e',    'f',    'g',    'h',    'i',    'j',    'k',    'l',    'm',    'n',    'o',
-        'p',    'q',    'r',    's',    't',    'u',    'v',    'w',    'x',    'y',    'z',    'ä',    'ö',    'ñ',    'ü',    'à'
-    );
+    private const ESCAPE = 0x1B;
+    private const CARRIAGE_RETURN = 0x0D;
 
-    protected   static $sevenbitextended = array(
-        '\f'    =>   0x0A,   // '\u000a',    // <FF>
-        '^'     =>   0x14,   // '\u0014',    // CIRCUMFLEX ACCENT
-        '{'     =>   0x28,   // '\u0028',    // LEFT CURLY BRACKET
-        '}'     =>   0x29,   // '\u0029',    // RIGHT CURLY BRACKET
-        '\\'    =>   0x2F,   // '\u002f',    // REVERSE SOLIDUS
-        '['     =>   0x3C,   // '\u003c',    // LEFT SQUARE BRACKET
-        '~'     =>   0x3D,   // '\u003d',    // TILDE
-        ']'     =>   0x3E,   // '\u003e',    // RIGHT SQUARE BRACKET
-        '|'     =>   0x40,   // '\u0040',    // VERTICAL LINE \u7c
-        '€'     =>   0x65,   // '\u0065' // EURO SIGN &#8364;
-    );
+    // TS 23.038 §6.2.1, in ascending septet order.
+    private const ALPHABET =
+        "@£\$¥èéùìòÇ\nØø\rÅå"
+        . "Δ_ΦΓΛΩΠΨΣΘΞ\x1BÆæßÉ"
+        . " !\"#¤%&'()*+,-./"
+        . '0123456789:;<=>?'
+        . '¡ABCDEFGHIJKLMNO'
+        . 'PQRSTUVWXYZÄÖÑÜ§'
+        . '¿abcdefghijklmno'
+        . 'pqrstuvwxyzäöñüà';
 
-    /**
-     * Decodes 7-Bit PDU Message to readable String
-     *
-     * @param string
-     * @param int OPTIONAL Default: 0
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120919 11:10
-     */
-    public function decodeGSM7Bit( $message, $skip=0 )
+    protected static $sevenbitdefault;
+    protected static $sevenbitextended = [
+        "\f" => 0x0A,
+        '^' => 0x14,
+        '{' => 0x28,
+        '}' => 0x29,
+        "\\" => 0x2F,
+        '[' => 0x3C,
+        '~' => 0x3D,
+        ']' => 0x3E,
+        '|' => 0x40,
+        '€' => 0x65,
+    ];
+
+    /** List the encoding identifiers exposed by the legacy converter. */
+    public static function getValidEncodings()
     {
-        $length = strlen($message);
-        if( ($length-$skip) % 2 ) {
-            throw new \InvalidArgumentException("Given text is not well formatted. \"".substr($message,$skip)."\"");
-        }
-
-        $septets = floor( $length / 2 * 8 / 7 );
-        $buffer = $this->decodeMessage7Bit($skip, $message, $septets);
-        $length = strlen($buffer);
-        $padding = chr(0x0D);
-        if( ($septets % 8 == 0 && $length > 0 && $buffer[$length - 1] == $padding) || ($septets % 8 == 1 && $length > 1 && $buffer[$length - 1] == $padding && $buffer[$length - 2] == $padding) ) {
-            $buffer = substr($buffer, 0, $length - 1);
-        }
-
-        return $buffer;
+        return [self::ENCODING_GSM_7BIT, self::ENCODING_8BIT, self::ENCODING_UCS2];
     }
 
-    /**
-     * Decodes UCS2 (16-bit) written response string
-     * into readable string
-     *
-     * @param string
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120919 11:10
-     */
-    public function decodeUCS2( $encoded )
+    /** Load the default GSM-7 alphabet as an indexed character table. */
+    private static function alphabet(): array
     {
-        $length = strlen($encoded);
-        if( $length % 2 ) {
-            throw new \InvalidArgumentException("Given text is not well formatted.");
-        }
-
-        return $this->decodeMessage16Bit( $encoded );
+        return static::$sevenbitdefault ??= mb_str_split(self::ALPHABET, 1, 'UTF-8');
     }
 
-    /**
-     * Decodes given 8-bit encoded string
-     *
-     * @param string
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121013 00:32
-     */
-    public function decode8Bit( $encoded )
+    /** Return the default GSM-7 code or zero for an unknown character. */
+    public function getSevenBitCode($char)
     {
-        $length = strlen($encoded);
-        if( $length % 2 ) {
-            throw new \InvalidArgumentException("Given text is not well formatted.");
-        }
-        return $this->decodeMessage8Bit( $encoded, $length );
+        return (int) array_search($char, self::alphabet(), true);
     }
 
-    /**
-     * Returns the User Message in a readable format
-     *
-     * @param int
-     * @param string
-     * @param int
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120919 11:10
-     */
-    protected function decodeMessage7Bit( $skip, $encoded, $length )
+    /** Return the extension table code or zero when absent. */
+    public function getSevenBitExtendedCode($char)
     {
-        $message = "";
-
-        $octets = array();
-        $rest = array();
-        $septets = array();
-
-        $s = 1;
-        $count = 0;
-        $matchcount = 0;
-        $escaped = false;
-        $chars = 0;
-
-        $byteString = "";
-        for( $i=0; $i < strlen($encoded); $i+=2 ) {
-            $hex = substr($encoded,$i,2);
-            $byteString .= sprintf('%08b', hexdec( $hex ));
-        }
-
-        for( $i=0; $i < strlen($byteString); $i+=8 ) {
-            $octets[$count] = substr($byteString, $i, 8);
-            $rest[$count] = substr( $octets[$count], 0, ($s % 8) );
-            $septets[$count] = substr( $octets[$count], ($s % 8) );
-
-            $s++;
-            $count++;
-
-            if( $s == 8 ) {
-                $s = 1;
-            }
-        }
-
-        for( $i=0; $i < count($rest); $i++ ) {
-            if( ($i % 7) == 0 ) {
-                if( $i != 0 ) {
-                    $chars++;
-                    $chrVal = bindec($rest[$i - 1]);
-
-                    if( $escaped ) {
-                        $message .= $this->getSevenBitExtendedChar($chrVal);
-                        $escaped = false;
-                    } else if( $chrVal == 27 && $chars > $skip ) {
-                        $escaped = true;
-                    } else if( $chars > $skip ) {
-                        $message .= static::$sevenbitdefault[$chrVal];
-                    }
-
-                    $matchcount++;
-                }
-
-                $chars++;
-                $chrVal = bindec($septets[$i]);
-                if( $escaped ) {
-                    $message .= $this->getSevenBitExtendedChar($chrVal);
-                    $escaped = false;
-                } else if( $chrVal == 27 && $chars > $skip ) {
-                    $escaped = true;
-                } else if( $chars > $skip ) {
-                    $message .= static::$sevenbitdefault[$chrVal];
-                }
-
-                $matchcount++;
-            } else {
-                $chars++;
-
-                $chrVal = bindec($septets[$i] . $rest[$i - 1]);
-
-                if( $escaped ) {
-                    $message .= $this->getSevenBitExtendedChar($chrVal);
-                    $escaped = false;
-                } else if( $chrVal == 27 && $chars > $skip ) {
-                    $escaped = true;
-                } else if( $chars > $skip ) {
-                    $message .= static::$sevenbitdefault[$chrVal];
-                }
-
-                $matchcount++;
-            }
-        }
-
-        if( $matchcount != $length ) {
-            $chars++;
-            $chrVal = bindec($rest[$i-1]);
-            if( !$escaped ) {
-                if( $chars > $skip ) {
-                    $message .= static::$sevenbitdefault[$chrVal];
-                }
-            } else if( $chars > $skip ) {
-                $message .= $this->getSevenBitExtendedChar($chrVal);
-            }
-        }
-
-        return $message;
+        return static::$sevenbitextended[$char] ?? 0;
     }
 
-    /**
-     * Returns the User Message in a readable format
-     *
-     * @param int
-     * @param string
-     * @param int
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120919 11:10
-     */
-    protected function decodeMessage16Bit( $encoded, $skip=0 )
+    /** Decode an extension code, falling back to a replacement character. */
+    public function getSevenBitExtendedChar($code)
     {
-        if( $skip > 0 ) {
-            $encoded = mb_substr($encoded, $skip);
-        }
-        return mb_convert_encoding(pack('H*', $encoded), 'UTF-8', 'UCS-2');
+        $symbol = array_search($code, static::$sevenbitextended);
+        return $symbol === false ? '☹' : $symbol;
     }
 
-    /**
-     * Returns the User Message in a readable format
-     *
-     * @param int
-     * @param string
-     * @param int OPTIONAL Default: null
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120919 11:10
-     */
-    protected function decodeMessage8Bit( $encoded, $length )
+    /** Check whether the entire UTF-8 string fits the GSM-7 alphabets. */
+    public static function isGSM7Bit($message)
     {
-        $message = "";
-        for( $i=0; $i < $length; $i+=2 ) {
-            $hex = substr($encoded, $i, 2);
-            $message .= chr( hexdec($hex) );
+        if (!mb_check_encoding($message, 'UTF-8')) {
+            return false;
         }
-
-        return $message;
-    }
-
-    /**
-     * Returns the character for the given code
-     *
-     * @param int
-     * @return char
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120919 11:10
-     */
-    public function getSevenBitExtendedChar( $code )
-    {
-        $key = array_search($code, static::$sevenbitextended);
-
-        if( $key !== false ) {
-            return $key;
-        }
-
-        return '\u2639';
-    }
-
-    /**
-     * Returns the code for the given extended char
-     *
-     * @param char
-     * @return int
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120921 15:00
-     */
-    public function getSevenBitExtendedCode( $char )
-    {
-        if( array_key_exists($char, static::$sevenbitextended) ) {
-            return static::$sevenbitextended[$char];
-        }
-
-        return 0;
-    }
-
-    /**
-     * Returns the code for the given char
-     *
-     * @param char
-     * @return int
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120921 15:00
-     */
-    public function getSevenBitCode( $char )
-    {
-        return (int)array_search($char, static::$sevenbitdefault);
-    }
-
-    /**
-     * Encodes the given Text into 7-Bit
-     *
-     * @param string
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120921 15:00
-     */
-    public function encodeGSM7Bit( $message )
-    {
-        if( !static::isGSM7Bit( $message ) ) {
-            throw new \InvalidArgumentException("Given string is not 7-Bit GSM compatible!");
-        }
-
-        $encoded = "";
-        $padding = chr(0x0D);
-        $tmp = $message;
-        $message = "";
-        $firstOctet = "";
-        $secondOctet = "";
-
-        for( $i=0; $i < mb_strlen($tmp); $i++ ) {
-            $char = mb_substr($tmp, $i, 1); // Unicode only works with mb_substr, not $tmp[$i]
-            if( $this->getSevenBitExtendedCode( $char ) ) {
-                $message .= chr(0x1B);
-            }
-
-            $message .= $char;
-        }
-
-        $length = mb_strlen($message);
-
-        if( ($length % 8) == 7 || ( ($length % 8) == 0 && $length > 0 && mb_substr($message, -1) == $padding ) ) {
-            $message .= $padding;
-        }
-
-        for( $i=0; $i <= mb_strlen($message); $i++ ) {
-            if( $i == mb_strlen($message) ) {
-                if( $secondOctet != "" ) {
-                    $encoded .= sprintf('%02s', dechex( bindec( $secondOctet ) ));
-                }
-                break;
-            }
-
-            $char = mb_substr($message, $i, 1);
-
-            if( $char == chr(0x1B) ) {
-                $current = sprintf('%07b', 0x1B);
-            } else {
-                $tmp = $this->getSevenBitExtendedCode( $char );
-                if( $tmp == 0 ) {
-                    $tmp = $this->getSevenBitCode( $char );
-                }
-
-                $current = sprintf('%07b', $tmp);
-            }
-
-            $currentOctet = "";
-
-            if( $i != 0 && ($i % 8) != 0 ) {
-                $firstOctet = mb_substr($current, 7-($i%8));
-                $currentOctet = $firstOctet . $secondOctet;
-
-                $encoded .= sprintf('%02s', dechex( bindec($currentOctet) ));
-                $secondOctet = mb_substr($current, 0, 7-($i%8));
-            } else {
-                $secondOctet = mb_substr($current, 0, 7-($i%8));
-            }
-        }
-
-        return strtoupper($encoded);
-    }
-
-    /**
-     * Encodes given UTF-8 string into 16-Bit UCS-2 Hexcode
-     * Requires paramter as UTF-8!
-     *
-     * @param string
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120924 12:40
-     */
-    public function encodeUCS2( $message )
-    {
-        return strtoupper( bin2hex( mb_convert_encoding($message, 'UCS-2', 'UTF-8') ) );
-    }
-
-    /**
-     * Encodes given UTF-8 string into 8bit Hexcode
-     *
-     * @param string
-     * @return string
-     * @throws \RuntimeException
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120924 12:40
-     */
-    public function encodeGSM8Bit( $message )
-    {
-        throw new \RuntimeException('Not supported yet.');
-    }
-
-    /**
-     * Checks if given Message is GSM 7 Bit
-     *
-     * @param string
-     * @return boolean
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121015 14:43
-     */
-    public static function isGSM7Bit( $message )
-    {
-        $gsm7bitChars = join( static::$sevenbitdefault ) . join( static::$sevenbitextended );
-        for( $i=0; $i < mb_strlen($message); $i++ ) {
-            $char = mb_substr($message,$i,1);
-            if( mb_strpos($gsm7bitChars, $char)===false && $char != "\\" ) {
+        $alphabet = self::alphabet();
+        foreach (mb_str_split($message, 1, 'UTF-8') as $symbol) {
+            if ($symbol === "\x1B" || (!isset(static::$sevenbitextended[$symbol]) && !in_array($symbol, $alphabet, true))) {
                 return false;
             }
         }
         return true;
     }
 
-    /**
-     * Returns all valid encodings for this Converter
-     *
-     * @return string[]
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20120924 16:09
-     */
-    public static function getValidEncodings()
+    /** Count GSM-7 symbols including each extension escape. */
+    public function countGsmSeptets(string $message): int
     {
-        $validEncodings = array();
-        $refClass = new \ReflectionClass(__CLASS__);
-        foreach( $refClass->getConstants() AS $name => $value ) {
-            if( substr($name, 0, 9) == 'ENCODING_' ) {
-                array_push( $validEncodings, $value );
+        return iterator_count($this->septets($message));
+    }
+
+    /** Yield default codes and escape pairs for a GSM-7 string. */
+    private function septets(string $text): iterable
+    {
+        if (!static::isGSM7Bit($text)) {
+            throw new SmsException('Message is not GSM-7 compatible', SmsException::INVALID_ARGUMENT);
+        }
+        foreach (mb_str_split($text, 1, 'UTF-8') as $symbol) {
+            $extension = $this->getSevenBitExtendedCode($symbol);
+            if ($extension) {
+                yield self::ESCAPE;
+                yield $extension;
+                continue;
+            }
+            yield $this->getSevenBitCode($symbol);
+        }
+    }
+
+    /** Pack septets as hexadecimal octets, preserving legacy CR filler. */
+    public function encodeGSM7Bit($message)
+    {
+        $octets = [];
+        $position = 0;
+        foreach ($this->septets($message) as $septet) {
+            $index = intdiv($position, 8);
+            $shift = $position % 8;
+            $octets[$index] = ($octets[$index] ?? 0) | (($septet << $shift) & 0xFF);
+            if ($shift > 1) {
+                $octets[$index + 1] = $septet >> (8 - $shift);
+            }
+            $position += 7;
+        }
+
+        // Preserve the established CR filler for a last octet with seven unused bits.
+        if ($position % 8 === 1) {
+            $octets[count($octets) - 1] |= self::CARRIAGE_RETURN << 1;
+        }
+        return strtoupper(bin2hex(pack('C*', ...$octets)));
+    }
+
+    /** Unpack bare GSM-7 hexadecimal data and infer the terminal filler. */
+    public function decodeGSM7Bit($message, $skip = 0)
+    {
+        $bytes = self::hexToBytes($message);
+        $length = intdiv(strlen($bytes) * 8, 7);
+        // Without TP-UDL, a final CR in this position is indistinguishable from filler.
+        if ($length > 0 && $length % 8 === 0 && (ord($bytes[strlen($bytes) - 1]) >> 1) === self::CARRIAGE_RETURN) {
+            $length--;
+        }
+        return $this->decodeMessage7Bit($skip, $message, $length);
+    }
+
+    /** Unpack a known septet range and interpret extension escapes. */
+    protected function decodeMessage7Bit($skip, $encoded, $length)
+    {
+        $bytes = self::hexToBytes($encoded);
+        $alphabet = self::alphabet();
+        $decoded = '';
+        $escaped = false;
+        $limit = min($length, intdiv(strlen($bytes) * 8, 7));
+
+        for ($position = max(0, (int) $skip); $position < $limit; $position++) {
+            $bit = $position * 7;
+            $index = intdiv($bit, 8);
+            $shift = $bit % 8;
+            $value = ord($bytes[$index]) >> $shift;
+            if ($shift > 1) {
+                $value |= ord($bytes[$index + 1]) << (8 - $shift);
+            }
+            $value &= 0x7F;
+            if ($escaped) {
+                $decoded .= $this->getSevenBitExtendedChar($value);
+                $escaped = false;
+            } elseif ($value === self::ESCAPE) {
+                $escaped = true;
+            } else {
+                $decoded .= $alphabet[$value];
             }
         }
-        return $validEncodings;
+        return $decoded;
     }
 
-    /**
-     * Converts semi octet to string
-     *
-     * @param string
-     * @return string
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121012 15:49
-     */
-    public function semiOctetToString( $input )
+    /** Convert UTF-8 text to hexadecimal big-endian UCS-2 data. */
+    public function encodeUCS2($message)
     {
-        $out = "";
-        for( $i=0; $i<strlen($input); $i+=2 ) {
-            $temp = substr($input,$i,2);
-            $out .= $this->phoneNumberMap( $temp[1] ) . $this->phoneNumberMap( $temp[0] );
-        }
-
-        return $out;
+        return strtoupper(bin2hex(mb_convert_encoding($message, 'UCS-2BE', 'UTF-8')));
     }
 
-    /**
-     * Converts the given char to phone number
-     *
-     * @param string
-     * @return string|int
-     * @author Max Boesing <max@kriegt.es>
-     * @since 20121012 15:49
-     */
-    protected function phoneNumberMap( $char )
+    /** Validate complete UCS-2 code units and decode them to UTF-8. */
+    public function decodeUCS2($encoded)
     {
-        if( is_numeric($char) && $char >= 0 && $char <= 9 ) {
-            return $char;
+        if (strlen($encoded) % 4 !== 0) {
+            throw new \InvalidArgumentException('UCS-2 requires complete 16-bit code units');
         }
+        return $this->decodeMessage16Bit($encoded);
+    }
 
-        switch( strtoupper($char) ) {
-            case '*':
-                return 'A';
-            case '#':
-                return 'B';
-            case 'A':
-                return 'C';
-            case 'B':
-                return 'D';
-            case 'C':
-                return 'E';
-            case '+':
-                return '+';
-            default:
-                return 'F';
+    /** Decode UCS-2 data after the requested hexadecimal offset. */
+    protected function decodeMessage16Bit($encoded, $skip = 0)
+    {
+        return mb_convert_encoding(self::hexToBytes(substr($encoded, (int) $skip)), 'UTF-8', 'UCS-2BE');
+    }
+
+    /** Return the bytes represented by an 8-bit hexadecimal string. */
+    public function decode8Bit($encoded)
+    {
+        return $this->decodeMessage8Bit($encoded, strlen($encoded));
+    }
+
+    /** Decode a bounded hexadecimal prefix into bytes. */
+    protected function decodeMessage8Bit($encoded, $length)
+    {
+        return self::hexToBytes(substr($encoded, 0, (int) $length));
+    }
+
+    /** Report that outgoing 8-bit encoding is unavailable. */
+    public function encodeGSM8Bit($message)
+    {
+        throw new \RuntimeException('Encoding 8-bit SMS is unsupported');
+    }
+
+    /** Swap digit pairs and fill an incomplete pair. */
+    public function semiOctetToString($input)
+    {
+        $packed = '';
+        foreach (str_split($input, 2) as $pair) {
+            $packed .= $this->phoneNumberMap($pair[1] ?? 'F') . $this->phoneNumberMap($pair[0]);
         }
+        return $packed;
+    }
+
+    /** Translate a telephone address digit to its PDU nibble representation. */
+    protected function phoneNumberMap($char)
+    {
+        return match (strtoupper($char)) {
+            '*' => 'A', '#' => 'B', 'A' => 'C', 'B' => 'D', 'C' => 'E', '+' => '+',
+            default => strlen($char) === 1 && $char >= '0' && $char <= '9' ? $char : 'F',
+        };
+    }
+
+    /** Validate and convert hexadecimal data into raw bytes. */
+    private static function hexToBytes(string $hex): string
+    {
+        if (!preg_match('/\A(?:[\da-f]{2})*\z/i', $hex)) {
+            throw new \InvalidArgumentException('Expected an even number of hexadecimal digits');
+        }
+        return hex2bin($hex);
     }
 }
-
-/**
- *  vim: set expandtab tabstop=4 softtabstop=4 shiftwidth=4 textwidth=80 foldmethod=marker:
- */

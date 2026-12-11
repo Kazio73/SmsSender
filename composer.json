@@ -1,10 +1,10 @@
 {
   "name": "kazio/smssender",
   "type": "library",
-  "description": "Simple SMS sender. Method txt and PDU are implemented. Code maked in OOP PHP 8.3",
+  "description": "SMS sending in text and PDU mode through an AT modem",
   "keywords": ["sms","smsSender", "sms pdu"],
   "homepage": "https://github.com/Kazio73/SmsSender",
-  "license": "AGPL-3.0",
+  "license": "GPL-2.0-only",
   "autoload": {
     "psr-4": {
       "Kazio\\SmsSender\\": "src/"
@@ -20,7 +20,13 @@
   ],
   "require": {
     "php": ">=8.1.0",
-    "ext-dio": "*"
+    "ext-dio": "*",
+    "ext-mbstring": "*"
   },
-  "minimum-stability": "dev"
+  "archive": {
+    "exclude": ["/composer.phar"]
+  },
+  "scripts": {
+    "test": "@php tests/run.php"
+  }
 }

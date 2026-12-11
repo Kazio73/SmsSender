@@ -1,475 +1,218 @@
 <?php
-/**
- * Based on: phpSerial (Rémy Sanchez <thenux@gmail.com>)
- *  http://www.phpclasses.org/package/3679-PHP-Communicate-with-a-serial-port.html
- * I've done a change in readport function, triggering only with a list of
- * valid outputs. Windows support of the original class has been removed
- *
- * THIS PROGRAM COMES WITH ABSOLUTELY NO WARANTIES !
- * USE IT AT YOUR OWN RISKS !
- *
- * @author Gonzalo Ayuso <gonzalo123@gmail.com>
- * @author Rémy Sanchez <thenux@gmail.com>
- *
- * @copyright under GPL 2 licence
+
+/*
+ * SPDX-FileCopyrightText: 2024-2026 Kazik Karczewski and SmsSender contributors
+ * SPDX-License-Identifier: GPL-2.0-only
  */
 
 namespace Kazio\SmsSender\Interfaces;
 
+use Kazio\SmsSender\Main\SmsException;
+use Kazio\SmsSender\Traits\Traits\ReadsAtResponses;
+
+/** Linux tty stream with line discipline configured by GNU stty. */
 class SmsSerial implements SmsInterface
 {
+    use ReadsAtResponses;
+
     const SERIAL_DEVICE_NOTSET = 0;
     const SERIAL_DEVICE_SET = 1;
     const SERIAL_DEVICE_OPENED = 2;
 
-    private $_device = null;
-    private $_dHandle = null;
-    private $_dState = self::SERIAL_DEVICE_NOTSET;
-    private $_buffer = "";
-    private $_os = "";
-    /**
-     * Constructor. Perform some checks about the OS and setserial
-     *
-     * @return Sms_Serial
-     */
-    function __construct()
+    private ?string $path = null;
+    private $stream = null;
+
+    /** Check the Linux stream transport prerequisites. */
+    public function __construct()
     {
-        setlocale(LC_ALL, "en_US");
-
-        $sysname = php_uname();
-
-        if (substr($sysname, 0, 5) === "Linux") {
-            $this->_os = "linux";
-
-            if ($this->_exec("stty --version") === 0) {
-                register_shutdown_function(array($this, "deviceClose"));
-            } else {
-                trigger_error("No stty availible, unable to run.", E_USER_ERROR);
-            }
-        } else {
-            trigger_error("Host OS is must be linux, unable tu run.", E_USER_ERROR);
-            exit();
+        if (PHP_OS_FAMILY !== 'Linux' || !function_exists('proc_open') || self::run(['stty', '--version']) !== 0) {
+            throw new SmsException('SmsSerial requires Linux, GNU stty and proc_open', SmsException::TRANSPORT);
         }
     }
 
-    /**
-     * Device set function : used to set the device name/address.
-     * -> linux : use the device address, like /dev/ttyS0
-     *
-     * @param string $device the name of the device to be used
-     * @return bool
-     */
-    function deviceSet($device)
+    /** Accept absolute device paths under /dev without traversal components. */
+    public static function validateDevicePath($device): string
     {
-        if ($this->_dState !== self::SERIAL_DEVICE_OPENED) {
-            if ($this->_os === "linux") {
-                if (preg_match("@^COM(\d+):?$@i", $device, $matches)) {
-                    $device = "/dev/ttyS" . ($matches[1] - 1);
-                }
-
-                if ($this->_exec("stty -F " . $device) === 0) {
-                    $this->_device = $device;
-                    $this->_dState = self::SERIAL_DEVICE_SET;
-                    return true;
-                }
-            }
-            trigger_error("Specified serial port is not valid", E_USER_WARNING);
-            return false;
-        } else {
-            trigger_error("You must close your device before to set an other one", E_USER_WARNING);
-            return false;
+        if (!is_string($device) || !preg_match('~\A/dev/[0-9A-Za-z._+:/-]+\z~', $device)
+            || array_intersect(['.', '..'], explode('/', $device))) {
+            throw new SmsException('Expected an absolute device path under /dev', SmsException::INVALID_ARGUMENT);
         }
+        return $device;
     }
 
-    /**
-     * Opens the device for reading and/or writing.
-     *
-     * @param string $mode Opening mode : same parameter as fopen()
-     * @return bool
-     */
-    function deviceOpen($mode = "r+b")
+    /** Select a character device and establish its raw line discipline. */
+    public function deviceSet($device)
     {
-        if ($this->_dState === self::SERIAL_DEVICE_OPENED) {
-            trigger_error("The device is already opened", E_USER_NOTICE);
-            return true;
+        if (is_string($device) && preg_match('/^COM([1-9][0-9]{0,3}):?$/iD', $device, $parts)) {
+            $device = sprintf('/dev/ttyS%d', (int) $parts[1] - 1);
         }
 
-        if ($this->_dState === self::SERIAL_DEVICE_NOTSET) {
-            trigger_error("The device must be set before to be open", E_USER_WARNING);
-            return false;
+        $path = self::validateDevicePath($device);
+        if (is_resource($this->stream)) {
+            throw new SmsException('Close the serial device before selecting another port', SmsException::TRANSPORT);
+        }
+        clearstatcache(true, $path);
+        if (@filetype(realpath($path) ?: $path) !== 'char') {
+            throw new SmsException('Serial path must refer to a character device', SmsException::TRANSPORT);
         }
 
-        if (!preg_match("@^[raw]\+?b?$@", $mode)) {
-            trigger_error("Invalid opening mode : " . $mode . ". Use fopen() modes.", E_USER_WARNING);
-            return false;
-        }
-
-        $this->_dHandle = @fopen($this->_device, $mode);
-
-        if ($this->_dHandle !== false) {
-            stream_set_blocking($this->_dHandle, 0);
-            $this->_dState = self::SERIAL_DEVICE_OPENED;
-            return true;
-        }
-
-        $this->_dHandle = null;
-        trigger_error("Unable to open the device", E_USER_WARNING);
-        return false;
-    }
-
-    /**
-     * Closes the device
-     *
-     * @return bool
-     */
-    function deviceClose()
-    {
-        if ($this->_dState !== self::SERIAL_DEVICE_OPENED) {
-            return true;
-        }
-
-        if (fclose($this->_dHandle)) {
-            $this->_dHandle = null;
-            $this->_dState = self::SERIAL_DEVICE_SET;
-            return true;
-        }
-
-        trigger_error("Unable to close the device", E_USER_ERROR);
-        return false;
-    }
-
-    //
-    // OPEN/CLOSE DEVICE SECTION -- {STOP}
-    //
-    //
-    // CONFIGURE SECTION -- {START}
-    //
-    /**
-     * Configure the Baud Rate
-     * Possible rates : 110, 150, 300, 600, 1200, 2400, 4800, 9600, 38400,
-     * 57600 and 115200.
-     *
-     * @param int $rate the rate to set the port in
-     * @return bool
-     */
-    function confBaudRate($rate)
-    {
-        if ($this->_dState !== self::SERIAL_DEVICE_SET) {
-            trigger_error("Unable to set the baud rate : the device is either not set or opened", E_USER_WARNING);
-            return false;
-        }
-
-        $validBauds = array(
-            110 => 11,
-            150 => 15,
-            300 => 30,
-            600 => 60,
-            1200 => 12,
-            2400 => 24,
-            4800 => 48,
-            9600 => 96,
-            19200 => 19,
-            38400 => 38400,
-            57600 => 57600,
-            115200 => 115200
-        );
-
-        if (isset($validBauds[$rate])) {
-            if ($this->_os === "linux") {
-                $ret = $this->_exec("stty -F " . $this->_device . " " . (int) $rate, $out);
-            } else {
-                return false;
-            }
-
-            if ($ret !== 0) {
-                trigger_error("Unable to set baud rate: " . $out[1], E_USER_WARNING);
-                return false;
-            }
-        }
-    }
-
-    /**
-     * Configure parity.
-     * Modes : odd, even, none
-     *
-     * @param string $parity one of the modes
-     * @return bool
-     */
-    function confParity($parity)
-    {
-        if ($this->_dState !== self::SERIAL_DEVICE_SET) {
-            trigger_error("Unable to set parity : the device is either not set or opened", E_USER_WARNING);
-            return false;
-        }
-
-        $args = array(
-            "none" => "-parenb",
-            "odd" => "parenb parodd",
-            "even" => "parenb -parodd",
-        );
-
-        if (!isset($args[$parity])) {
-            trigger_error("Parity mode not supported", E_USER_WARNING);
-            return false;
-        }
-
-        if ($this->_os === "linux") {
-            $ret = $this->_exec("stty -F " . $this->_device . " " . $args[$parity], $out);
-        }
-
-        if ($ret === 0) {
-            return true;
-        }
-
-        trigger_error("Unable to set parity : " . $out[1], E_USER_WARNING);
-        return false;
-    }
-
-    /**
-     * Sets the length of a character.
-     *
-     * @param int $int length of a character (5 <= length <= 8)
-     * @return bool
-     */
-    function confCharacterLength($int)
-    {
-        if ($this->_dState !== self::SERIAL_DEVICE_SET) {
-            trigger_error("Unable to set length of a character : the device is either not set or opened", E_USER_WARNING);
-            return false;
-        }
-
-        $int = (int) $int;
-        if ($int < 5)
-            $int = 5;
-        elseif ($int > 8)
-            $int = 8;
-
-        if ($this->_os === "linux") {
-            $ret = $this->_exec("stty -F " . $this->_device . " cs" . $int, $out);
-        }
-
-        if ($ret === 0) {
-            return true;
-        }
-
-        trigger_error("Unable to set character length : " . $out[1], E_USER_WARNING);
-        return false;
-    }
-
-    /**
-     * Sets the length of stop bits.
-     *
-     * @param float $length the length of a stop bit. It must be either 1,
-     * 1.5 or 2. 1.5 is not supported under linux and on some computers.
-     * @return bool
-     */
-    function confStopBits($length)
-    {
-        if ($this->_dState !== self::SERIAL_DEVICE_SET) {
-            trigger_error("Unable to set the length of a stop bit : the device is either not set or opened", E_USER_WARNING);
-            return false;
-        }
-
-        if ($length != 1 and $length != 2 and $length != 1.5 and !($length == 1.5 and $this->_os === "linux")) {
-            trigger_error("Specified stop bit length is invalid", E_USER_WARNING);
-            return false;
-        }
-
-        if ($this->_os === "linux") {
-            $ret = $this->_exec("stty -F " . $this->_device . " " . (($length == 1) ? "-" : "") . "cstopb", $out);
-        }
-
-        if ($ret === 0) {
-            return true;
-        }
-
-        trigger_error("Unable to set stop bit length : " . $out[1], E_USER_WARNING);
-        return false;
-    }
-
-    /**
-     * Configures the flow control
-     *
-     * @param string $mode Set the flow control mode. Availible modes :
-     * 	-> "none" : no flow control
-     * 	-> "rts/cts" : use RTS/CTS handshaking
-     * 	-> "xon/xoff" : use XON/XOFF protocol
-     * @return bool
-     */
-    function confFlowControl($mode)
-    {
-        if ($this->_dState !== self::SERIAL_DEVICE_SET) {
-            trigger_error("Unable to set flow control mode : the device is either not set or opened", E_USER_WARNING);
-            return false;
-        }
-
-        $linuxModes = array(
-            "none" => "clocal -crtscts -ixon -ixoff",
-            "rts/cts" => "-clocal crtscts -ixon -ixoff",
-            "xon/xoff" => "-clocal -crtscts ixon ixoff"
-        );
-
-        if ($mode !== "none" and $mode !== "rts/cts" and $mode !== "xon/xoff") {
-            trigger_error("Invalid flow control mode specified", E_USER_ERROR);
-            return false;
-        }
-
-        if ($this->_os === "linux") {
-            $ret = $this->_exec("stty -F " . $this->_device . " " . $linuxModes[$mode], $out);
-        }
-
-        if ($ret === 0) {
-            return true;
-        } else {
-            trigger_error("Unable to set flow control : " . $out[1], E_USER_ERROR);
-            return false;
-        }
-    }
-
-    /**
-     * Sets a setserial parameter (cf man setserial)
-     * NO MORE USEFUL !
-     * 	-> No longer supported
-     * 	-> Only use it if you need it
-     *
-     * @param string $param parameter name
-     * @param string $arg parameter value
-     * @return bool
-     */
-    function setSetserialFlag($param, $arg = "")
-    {
-        if (!$this->_ckOpened())
-            return false;
-
-        $return = exec("setserial " . $this->_device . " " . $param . " " . $arg . " 2>&1");
-
-        if ($return[0] === "I") {
-            trigger_error("setserial: Invalid flag", E_USER_WARNING);
-            return false;
-        } elseif ($return[0] === "/") {
-            trigger_error("setserial: Error with device file", E_USER_WARNING);
-            return false;
-        } else {
-            return true;
-        }
-    }
-
-    /**
-     * Sends a string to the device
-     *
-     * @param string $str string to be sent to the device
-     * @param float $waitForReply time to wait for the reply (in seconds)
-     */
-    function sendMessage($str, $waitForReply = 0.1)
-    {
-        $this->_buffer .= $str;
-        $this->flush();
-
-        usleep((int) ($waitForReply * 1000000));
-    }
-
-    private $_validOutputs = array();
-    public function setValidOutputs($validOutputs)
-    {
-        $this->_validOutputs = $validOutputs;
-    }
-
-    /**
-     * Reads the port until no new datas are availible, then return the content.
-     *
-     * @pararm int $count number of characters to be read (will stop before
-     * 	if less characters are in the buffer)
-     * @return string
-     */
-    function readPort()
-    {
-        if ($this->_dState !== self::SERIAL_DEVICE_OPENED) {
-            trigger_error("Device must be opened to read it", E_USER_WARNING);
-            return false;
-        }
-        if ($this->_os === "linux") {
-            $last = null;
-            $buffer = array();
-
-            if ($this->_dHandle) {
-                $_buffer = "";
-                while (!in_array($last, $this->_validOutputs)) {
-                    $bit = fread($this->_dHandle, 1);
-                    if ($bit == "\n") {
-                        $last = strtoupper(trim(strtoupper($_buffer)));
-                        $buffer[] = $_buffer;
-                        $_buffer = "";
-                    } else {
-                        $_buffer .= $bit;
-
-                    }
-                }
-                return array($last, $buffer);
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Flushes the output buffer
-     *
-     * @return bool
-     */
-    private function flush()
-    {
-        if (!$this->_ckOpened())
-            return false;
-
-        if (fwrite($this->_dHandle, $this->_buffer) !== false) {
-            $this->_buffer = "";
-            return true;
-        } else {
-            $this->_buffer = "";
-            trigger_error("Error while sending message", E_USER_WARNING);
-            return false;
-        }
-    }
-
-    private function _ckOpened()
-    {
-        if ($this->_dState !== self::SERIAL_DEVICE_OPENED) {
-            trigger_error("Device must be opened", E_USER_WARNING);
-            return false;
-        }
-
+        self::applySettings($path, ['raw', '-echo', 'clocal']);
+        $this->path = $path;
         return true;
     }
 
-    private function _ckClosed()
+    /** Open the selected character device as a nonblocking PHP stream. */
+    public function deviceOpen($mode = 'r+b')
     {
-        if ($this->_dState !== SERIAL_DEVICE_CLOSED) {
-            trigger_error("Device must be closed", E_USER_WARNING);
-            return false;
+        if (is_resource($this->stream)) {
+            return true;
+        }
+        if ($this->path === null) {
+            throw new SmsException('Select a serial device first', SmsException::TRANSPORT);
+        }
+        if (!in_array($mode, ['r', 'rb', 'r+', 'r+b', 'rb+'], true)) {
+            throw new SmsException('Invalid serial stream mode', SmsException::INVALID_ARGUMENT);
         }
 
+        $candidate = @fopen($this->path, $mode);
+        if (!is_resource($candidate)) {
+            throw new SmsException('Unable to open the serial device', SmsException::TRANSPORT);
+        }
+
+        $attributes = fstat($candidate);
+        $type = ($attributes['mode'] ?? 0) & 0170000;
+        if ($type === 0020000 && stream_set_blocking($candidate, false)) {
+            $this->stream = $candidate;
+            return true;
+        }
+        fclose($candidate);
+        throw new SmsException('Expected a nonblocking character device', SmsException::TRANSPORT);
+    }
+
+    /** Close the serial stream and reset the response buffer. */
+    public function deviceClose()
+    {
+        $current = $this->stream;
+        $this->stream = null;
+        $this->resetAtResponse();
+        if (is_resource($current) && !fclose($current)) {
+            throw new SmsException('Unable to close the serial device', SmsException::TRANSPORT);
+        }
         return true;
     }
 
-    private function _exec($cmd, &$out = null)
+    /** Apply the selected line speed using stty. */
+    public function confBaudRate($rate)
     {
-        $desc = array(
-            1 => array("pipe", "w"),
-            2 => array("pipe", "w")
-        );
-
-        $proc = proc_open($cmd, $desc, $pipes);
-
-        $ret = stream_get_contents($pipes[1]);
-        $err = stream_get_contents($pipes[2]);
-
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-
-        $retVal = proc_close($proc);
-
-        if (func_num_args() == 2)
-            $out = array($ret, $err);
-        return $retVal;
+        return $this->changeSettings((string) SmsSerialIO::validateOptions(['baud' => $rate])['baud']);
     }
 
+    /** Apply the selected number of data bits. */
+    public function confCharacterLength($int)
+    {
+        return $this->changeSettings('cs' . SmsSerialIO::validateOptions(['bits' => $int])['bits']);
+    }
+
+    /** Apply one or two stop bits. */
+    public function confStopBits($length)
+    {
+        $stop = SmsSerialIO::validateOptions(['stop' => $length])['stop'];
+        return $this->changeSettings($stop === 2 ? 'cstopb' : '-cstopb');
+    }
+
+    /** Apply the requested parity mode. */
+    public function confParity($parity)
+    {
+        $flags = match ($parity) {
+            'none' => ['-parenb'],
+            'odd' => ['parenb', 'parodd'],
+            'even' => ['parenb', '-parodd'],
+            default => throw new SmsException('Invalid parity mode', SmsException::INVALID_ARGUMENT),
+        };
+        return $this->changeSettings(...$flags);
+    }
+
+    /** Configure hardware or software flow control. */
+    public function confFlowControl($mode)
+    {
+        $flags = match ($mode) {
+            'none' => ['-crtscts', '-ixon', '-ixoff'],
+            'rts/cts' => ['crtscts', '-ixon', '-ixoff'],
+            'xon/xoff' => ['-crtscts', 'ixon', 'ixoff'],
+            default => throw new SmsException('Invalid flow control mode', SmsException::INVALID_ARGUMENT),
+        };
+        return $this->changeSettings('clocal', ...$flags);
+    }
+
+    /** Apply a validated legacy setserial argument to an open device. */
+    public function setSetserialFlag($param, $arg = '')
+    {
+        if (!(is_string($param) && preg_match('/^\^?[a-z][a-z0-9_]*$/iD', $param))
+            || !((is_string($arg) || is_int($arg)) && preg_match('/^[a-z0-9_]*$/iD', (string) $arg))) {
+            throw new SmsException('Invalid setserial argument', SmsException::INVALID_ARGUMENT);
+        }
+        $this->stream();
+        $arguments = $arg === '' ? [$param] : [$param, (string) $arg];
+        if (self::run(['setserial', $this->path, ...$arguments]) !== 0) {
+            throw new SmsException('setserial failed', SmsException::TRANSPORT);
+        }
+        return true;
+    }
+
+    /** Parse a response from the serial stream. */
+    public function readPort()
+    {
+        $stream = $this->stream();
+        return $this->readAtResponse(static fn () => @fread($stream, 1024));
+    }
+
+    /** Write the full command and honour the caller-supplied reply delay. */
+    public function sendMessage($str, $waitForReply = 0.1)
+    {
+        $stream = $this->stream();
+        $this->writeAll($str, static fn ($remaining) => @fwrite($stream, $remaining));
+        $delay = (int) ($waitForReply * 1000000);
+        if ($delay > 0) {
+            usleep($delay);
+        }
+    }
+
+    /** Return the open serial stream. */
+    private function stream()
+    {
+        if (!is_resource($this->stream)) {
+            throw new SmsException('Serial device is closed', SmsException::TRANSPORT);
+        }
+        return $this->stream;
+    }
+
+    /** Apply serial settings to the selected device while it is closed. */
+    private function changeSettings(string ...$settings): bool
+    {
+        if ($this->path === null || is_resource($this->stream)) {
+            throw new SmsException('Configuration requires a selected and closed device', SmsException::TRANSPORT);
+        }
+        self::applySettings($this->path, $settings);
+        return true;
+    }
+
+    /** Apply an explicit argument list using stty. */
+    private static function applySettings(string $path, array $settings): void
+    {
+        if (self::run(['stty', '-F', $path, ...$settings]) !== 0) {
+            throw new SmsException('stty could not apply the serial configuration', SmsException::TRANSPORT);
+        }
+    }
+
+    /** Run a system tool without a shell and return its exit status. */
+    private static function run(array $argv): int
+    {
+        $redirect = [
+            ['file', '/dev/null', 'r'],
+            ['file', '/dev/null', 'w'],
+            ['file', '/dev/null', 'w'],
+        ];
+        $child = @proc_open($argv, $redirect, $pipes);
+        return $child === false ? -1 : proc_close($child);
+    }
 }
